@@ -53,6 +53,7 @@ jobs:
             Silicium-ACPI/Platforms/Xiaomi/pipa_k/DSDT.aml \
             --ufs-rails --ufs-dep-scm --pkg-fix --qpep-crs \
             --pipa-qup --pipa-i2c15 --pipa-bklt --pipa-spi4 \
+            --pipa-touch-irq --pipa-hall --pipa-cdsp \
             --pipa-bt --pipa-btpwr --pipa-bt-own --pipa-wpwr \
             --pipa-gpu --pipa-pcie --pcie-nopep \
             --pipa-battery --pipa-typec --pipa-audio

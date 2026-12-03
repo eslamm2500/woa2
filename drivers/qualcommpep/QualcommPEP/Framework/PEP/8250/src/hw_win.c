@@ -39,6 +39,9 @@
 #include "pnp_resources.h"
 #include "ufs_cxmx_owner.h"
 #include "ufs_native_provision.h"
+#if defined(PEP_TARGET_8250)
+#include "qmp_win.h"
+#endif
 #include "required.h"
 #include "scalar_required.h"
 #include "group_vote.h"
@@ -2529,7 +2532,7 @@ static void audio_init_tert_tdm_pins(hwio_win_ctx_t* io)
     }
 }
 
-static void qmp_probe_aop_msgram(void)
+static void qmp_probe_aop_msgram(WDFDEVICE dev)
 {
     PHYSICAL_ADDRESS pa;
     PUCHAR base;
@@ -2569,6 +2572,34 @@ static void qmp_probe_aop_msgram(void)
                     "qmp: aop-probe invalid header magic=0x%08lX ver=%lu feat=0x%08lX "
                     "rlink=0x%08lX (state untouched)",
                     magic, version, features, remote_link);
+        return;
+    }
+
+    if (remote_up && dev && qmp_win_is_ready(dev)) {
+        /* Send AOP subsystem load_state votes required for DSPs (ADSP/CDSP/SLPI) on SM8250. */
+        static const struct {
+            const char* name;
+            BOOLEAN on;
+        } votes[] = {
+            {"adsp", TRUE},
+            {"cdsp", TRUE},
+            {"slpi", TRUE},
+            {"spss", FALSE},
+        };
+        for (ULONG i = 0u; i < RTL_NUMBER_OF(votes); ++i) {
+            NTSTATUS qst = qmp_win_send_load_state(dev, votes[i].name, votes[i].on);
+            if (NT_SUCCESS(qst)) {
+                TraceEvents(TRACE_LEVEL_INFORMATION, TRACE_RESOURCE,
+                            "qmp: load_state subsys=%s val=%s ok", votes[i].name,
+                            votes[i].on ? "on" : "off");
+            } else {
+                TraceEvents(TRACE_LEVEL_WARNING, TRACE_RESOURCE,
+                            "qmp: load_state subsys=%s val=%s status=%08X", votes[i].name,
+                            votes[i].on ? "on" : "off", qst);
+                if (qst == STATUS_IO_TIMEOUT || qst == STATUS_DEVICE_NOT_READY)
+                    break;
+            }
+        }
     }
 }
 #endif
@@ -6596,7 +6627,7 @@ NTSTATUS hw_backend_win_d0_revalidate(_In_ WDFDEVICE dev)
         if (o->tert_tdm_pin_init)
             audio_init_tert_tdm_pins(&inst->io);
         if (o->enable_qmp_load_state)
-            qmp_probe_aop_msgram();
+            qmp_probe_aop_msgram(dev);
 #endif
         trace_report(&inst->core);
         result = STATUS_SUCCESS;

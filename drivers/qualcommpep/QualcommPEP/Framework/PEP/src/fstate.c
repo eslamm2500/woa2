@@ -13,6 +13,11 @@
 #include "state_txn.h"
 #include "ufs_catalog.h"
 #include "ufs_pstate_graph_bridge.h"
+#if defined(PEP_TARGET_8250)
+#include "ufs_hc_guard.h"
+static volatile LONG g_ufs_fstate_hw_gated;
+static volatile LONG g_ufs_fstate_faulted;
+#endif
 #include "dispatch/fstate_types.h"
 #include "dispatch/node_types.h"
 #include "dispatch/work_types.h"
@@ -250,14 +255,57 @@ VOID pep_notify_comp_idle_state_work(_Inout_ pep_notify_comp_idle_state_t* s,
         return;
     }
 #if defined(PEP_TARGET_8250)
-    /* SM8250 bring-up: gating the UFS clocks/bandwidth on F1 leaves the Kona storufs host
-     * controller in a fatal power-mode error (HCS.UPMCRS=5, IE=0) after the next F0 -> boot disk
-     * I/O hangs. Until the UFS hibern8/F1 handshake is understood, keep UFS resources on and
-     * acknowledge its F-states without touching hardware (registry UfsFStateGating=1 re-enables). */
-    if (pep_8250_is_ufs(&n->instance_path) &&
-        registry_query_u_long(L"UfsFStateGating", 0u) == 0u) {
-        n->current_f_state[s->comp] = s->idle_state;
-        goto complete;
+    /* SM8250 UFS F-state safe gating:
+     * Default UfsFStateGating=0 keeps UFS clocks/bandwidth on (safest for retail pipa).
+     * When UfsFStateGating=1, inspect UFSHCI (0x01D84000) before gating F1 (require no active
+     * UTRL/UTMRL doorbells, UCRDY=1, UPMCRS!=BUSY/FATAL_ERROR), enforce post-F0 clock settle
+     * delay (UfsRestoreDelayUs, default 500 us), and latch off gating if UPMCRS=5/IE=0 occurs. */
+    if (pep_8250_is_ufs(&n->instance_path)) {
+        if (registry_query_u_long(L"UfsFStateGating", 0u) == 0u ||
+            InterlockedCompareExchange(&g_ufs_fstate_faulted, 0, 0) != 0) {
+            n->current_f_state[s->comp] = s->idle_state;
+            goto complete;
+        }
+        if ((s->idle_state == 0u && s->driver_notified) ||
+            (s->idle_state != 0u && !s->driver_notified))
+            goto complete;
+        if (s->idle_state != 0u) {
+            ufs_hc_snapshot_t snap;
+            if (!ufs_hc_safe_to_gate_fstate(&snap)) {
+                pep_log_write(PEPLOG_EVT_IDLE, 0x81u, STATUS_DEVICE_BUSY, snap.hce, snap.hcs,
+                              snap.utrldbr, snap.utmrldbr);
+                n->current_f_state[s->comp] = s->idle_state;
+                goto complete;
+            }
+            if (!pep_execute_verified_comp_f_state(n, s->comp, s->idle_state)) {
+                pep_log_write(PEPLOG_EVT_IDLE, 0x80u, STATUS_NOT_SUPPORTED, 0u, s->comp,
+                              s->driver_notified, s->idle_state);
+                return;
+            }
+            InterlockedExchange(&g_ufs_fstate_hw_gated, 1);
+            n->current_f_state[s->comp] = s->idle_state;
+            goto complete;
+        } else {
+            ufs_hc_snapshot_t snap;
+            if (InterlockedExchange(&g_ufs_fstate_hw_gated, 0) == 0) {
+                n->current_f_state[s->comp] = 0u;
+                goto complete;
+            }
+            if (!pep_execute_verified_comp_f_state(n, s->comp, 0u)) {
+                InterlockedExchange(&g_ufs_fstate_faulted, 1);
+                pep_log_write(PEPLOG_EVT_IDLE, 0x82u, STATUS_UNSUCCESSFUL, 0u, s->comp,
+                              s->driver_notified, 0u);
+                return;
+            }
+            if (!ufs_hc_post_restore_healthy(registry_query_u_long(L"UfsRestoreDelayUs", 500u),
+                                             &snap)) {
+                InterlockedExchange(&g_ufs_fstate_faulted, 1);
+                pep_log_write(PEPLOG_EVT_IDLE, 0x83u, STATUS_IO_DEVICE_ERROR, snap.hce, snap.hcs,
+                              snap.ie, 0u);
+            }
+            n->current_f_state[s->comp] = 0u;
+            goto complete;
+        }
     }
 #endif
     /* Restore resources before F0; release them after the driver enters an idle state. */

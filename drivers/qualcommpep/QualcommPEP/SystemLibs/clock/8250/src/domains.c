@@ -77,8 +77,15 @@ static const oem_power_domain_t target_domains[] = {
     {"cx_gdsc", 0x00020034u, UINT64_C(0x03D9106C)},
     {"cx_gdsc_wa_gemnoc", 0x0002003Au, UINT64_C(0x03D9106C)},
     {"mvsc_gdsc", 0x00020038u, UINT64_C(0x0ABF0BF8)},
+    {"mvs1c_gdsc", 0x0002003Bu, UINT64_C(0x0ABF0C98)},
     {"mvs0_gdsc", 0x00020037u, UINT64_C(0x0ABF0D18)},
     {"mvs1_gdsc", 0x00020039u, UINT64_C(0x0ABF0D98)},
+    /* SM8250 CAMCC GDSCs (0x0AD00000). */
+    {"bps_gdsc", 0x0002003Cu, UINT64_C(0x0AD06004)},
+    {"ipe_0_gdsc", 0x0002003Du, UINT64_C(0x0AD07004)},
+    {"ife_0_gdsc", 0x0002003Eu, UINT64_C(0x0AD09004)},
+    {"ife_1_gdsc", 0x0002003Fu, UINT64_C(0x0AD0A004)},
+    {"titan_top_gdsc", 0x00020040u, UINT64_C(0x0AD0B134)},
 };
 
 int oem_get_power_domain(const char* name, oem_power_domain_t* out)

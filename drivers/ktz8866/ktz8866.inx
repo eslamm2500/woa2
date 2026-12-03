@@ -7,7 +7,7 @@ Class       = System
 ClassGuid   = {4d36e97d-e325-11ce-bfc1-08002be10318}
 Provider    = %Mfg%
 CatalogFile = ktz8866.cat
-DriverVer   = 11/28/2026,1.0.0.2
+DriverVer   = 12/03/2026,1.0.0.3
 PnpLockdown = 1
 
 [DestinationDirs]
@@ -35,8 +35,8 @@ ktz8866.sys
 AddReg = Ktz_HW
 
 [Ktz_HW]
-; uncomment / set to force a brightness (0..2047) at start
-HKR,,Brightness,0x00010001,1009
+; Default initial brightness (0..2047); NOCLOBBER (0x00010003) preserves saved user brightness across driver updates
+HKR,,Brightness,0x00010003,1009
 HKR,,Security,,"D:P(A;;GA;;;SY)(A;;GA;;;BA)(A;;GRGW;;;AU)"
 
 [Ktz_Inst.NT.Services]

@@ -56,6 +56,8 @@
 #define FSA4480_SEL_SBU_REVERSE         ((UCHAR)0x60u) /* SBU1_H->SBU2, SBU2_H->SBU1 */
 #define FSA4480_SEL_USB                 ((UCHAR)0x18u) /* DN_L->DN, DP_R->DP */
 #define FSA4480_SEL_AUDIO_CTIA          ((UCHAR)0x01u) /* L/R audio, Sense->GSBU1, MIC->SBU1, AGND->SBU2 */
+#define FSA4480_SEL_AUDIO_OMTP          ((UCHAR)0x06u) /* L/R audio, Sense->GSBU2, MIC->SBU2, AGND->SBU1 */
+#define FSA4480_SEL_AUDIO_HP_ONLY       ((UCHAR)0x00u) /* L/R audio + AGND/Sense, MIC disconnected */
 
 /* ---------------- Parade PS5169 Register Map (i2c17 @ 0x28) ---------------- */
 #define PS5169_REG_MODE                 0x40u
@@ -79,6 +81,10 @@
 #define PS5169_MODE_USB_DP_2LANE_FLIP   ((UCHAR)0xF0u) /* USB3 + DP 2-Lane Flip */
 #define PS5169_MODE_DP_4LANE_NORM       ((UCHAR)0xA0u) /* DP 4-Lane Normal */
 #define PS5169_MODE_DP_4LANE_FLIP       ((UCHAR)0xB0u) /* DP 4-Lane Flip */
+#define PS5169_AUX_ENABLE               ((UCHAR)0x00u) /* Reg 0xA0: DP AUX path enabled */
+#define PS5169_AUX_DISABLE              ((UCHAR)0x02u) /* Reg 0xA0: DP AUX path High-Z */
+#define PS5169_HPD_LOW                  ((UCHAR)0x00u) /* Reg 0xA1: HPD deasserted */
+#define PS5169_HPD_HIGH                 ((UCHAR)0x04u) /* Reg 0xA1: HPD asserted */
 #define PS5169_EQ_REG_COUNT             6u
 
 static const UCHAR g_Ps5169EqRegs[PS5169_EQ_REG_COUNT] = {
@@ -133,6 +139,8 @@ typedef struct _DEV_CTX {
     BOOLEAN modeInitialized;
     BOOLEAN hasSavedSuspendState;
     BOOLEAN pendingPeerSync;
+    BOOLEAN hpdAsserted;
+    PIPAUSBC_AUDIO_MODE audioMode;
     UCHAR savedEqRegs[PS5169_EQ_REG_COUNT];
     UCHAR savedEqValidMask;
     UCHAR eqCustomizedMask;
@@ -488,6 +496,7 @@ static VOID PipaFlushStateToRegistry(_In_ WDFDEVICE dev, _In_ PDEV_CTX c)
     ULONG lastNotify;
     ULONG notifyCount;
     ULONG lastErr;
+    ULONG audioModeVal;
     UCHAR snap[8];
     WCHAR dump[96];
 
@@ -499,6 +508,7 @@ static VOID PipaFlushStateToRegistry(_In_ WDFDEVICE dev, _In_ PDEV_CTX c)
     lastNotify = c->lastNotifyCode;
     notifyCount = c->notifyCount;
     lastErr = (ULONG)c->lastError;
+    audioModeVal = (ULONG)c->audioMode;
     RtlCopyMemory(snap, c->regsSnapshot, sizeof(snap));
     WdfWaitLockRelease(c->lock);
 
@@ -514,6 +524,35 @@ static VOID PipaFlushStateToRegistry(_In_ WDFDEVICE dev, _In_ PDEV_CTX c)
     PipaSaveDwordReg(dev, L"UsbCLastNotify", lastNotify);
     PipaSaveDwordReg(dev, L"UsbCNotifyCount", notifyCount);
     PipaSaveDwordReg(dev, L"UsbCLastError", lastErr);
+    if (kind == PIPAUSBC_CHIP_FSA4480) {
+        PipaSaveDwordReg(dev, L"UsbCAudioMode", audioModeVal);
+    }
+}
+
+static VOID PipaGetFsa4480AudioRegs(
+    _In_ PIPAUSBC_AUDIO_MODE audioMode,
+    _Out_ UCHAR *enableVal,
+    _Out_ UCHAR *selectVal
+)
+{
+    switch (audioMode) {
+    case PIPAUSBC_AUDIO_OMTP:
+        *enableVal = (UCHAR)(FSA4480_ENABLE_DEVICE | FSA4480_ENABLE_USB |
+                             FSA4480_ENABLE_SENSE | FSA4480_ENABLE_MIC | FSA4480_ENABLE_AGND);
+        *selectVal = FSA4480_SEL_AUDIO_OMTP;
+        break;
+    case PIPAUSBC_AUDIO_HEADPHONES_ONLY:
+        *enableVal = (UCHAR)(FSA4480_ENABLE_DEVICE | FSA4480_ENABLE_USB |
+                             FSA4480_ENABLE_SENSE | FSA4480_ENABLE_AGND);
+        *selectVal = FSA4480_SEL_AUDIO_HP_ONLY;
+        break;
+    case PIPAUSBC_AUDIO_CTIA:
+    default:
+        *enableVal = (UCHAR)(FSA4480_ENABLE_DEVICE | FSA4480_ENABLE_USB |
+                             FSA4480_ENABLE_SENSE | FSA4480_ENABLE_MIC | FSA4480_ENABLE_AGND);
+        *selectVal = FSA4480_SEL_AUDIO_CTIA;
+        break;
+    }
 }
 
 static VOID PipaGetFsa4480ModeRegs(_In_ PIPAUSBC_MODE mode, _Out_ UCHAR *enableVal, _Out_ UCHAR *selectVal)
@@ -573,9 +612,19 @@ static UCHAR PipaGetPs5169ModeReg(_In_ PIPAUSBC_MODE mode)
     }
 }
 
-static PIPAUSBC_MODE PipaInferPs5169Mode(_In_ UCHAR reg40)
+static BOOLEAN PipaIsDpMode(_In_ PIPAUSBC_MODE mode)
+{
+    return (BOOLEAN)(mode == PIPAUSBC_MODE_USB_DP_2LANE_NORMAL ||
+                     mode == PIPAUSBC_MODE_USB_DP_2LANE_FLIP ||
+                     mode == PIPAUSBC_MODE_DP_4LANE_NORMAL ||
+                     mode == PIPAUSBC_MODE_DP_4LANE_FLIP);
+}
+
+static PIPAUSBC_MODE PipaInferPs5169Mode(_In_ UCHAR reg40, _In_ BOOLEAN allowSafe)
 {
     switch (reg40) {
+    case PS5169_MODE_SAFE:
+        return allowSafe ? PIPAUSBC_MODE_SAFE : PIPAUSBC_MODE_USB_NORMAL;
     case PS5169_MODE_USB_NORMAL:
         return PIPAUSBC_MODE_USB_NORMAL;
     case PS5169_MODE_USB_FLIP:
@@ -795,7 +844,12 @@ static NTSTATUS PipaApplyModeLocked(_In_ PDEV_CTX c, _In_ PIPAUSBC_MODE mode)
         UCHAR curSel = 0;
         BOOLEAN haveCur;
 
-        PipaGetFsa4480ModeRegs(mode, &en, &sel);
+        if (mode == PIPAUSBC_MODE_AUDIO_ACCESSORY) {
+            PIPAUSBC_AUDIO_MODE am = (c->audioMode != PIPAUSBC_AUDIO_OFF) ? c->audioMode : PIPAUSBC_AUDIO_CTIA;
+            PipaGetFsa4480AudioRegs(am, &en, &sel);
+        } else {
+            PipaGetFsa4480ModeRegs(mode, &en, &sel);
+        }
         haveCur = NT_SUCCESS(PipaSpbReadReg(c, FSA4480_REG_SWITCH_SETTINGS, &curEn)) &&
                   NT_SUCCESS(PipaSpbReadReg(c, FSA4480_REG_SWITCH_SELECT, &curSel));
 
@@ -820,15 +874,64 @@ static NTSTATUS PipaApplyModeLocked(_In_ PDEV_CTX c, _In_ PIPAUSBC_MODE mode)
         }
     } else if (c->chipKind == PIPAUSBC_CHIP_PS5169) {
         UCHAR target40 = PipaGetPs5169ModeReg(mode);
+        UCHAR targetA0 = PipaIsDpMode(mode) ? PS5169_AUX_ENABLE : PS5169_AUX_DISABLE;
+        UCHAR targetA1 = PipaIsDpMode(mode) ? PS5169_HPD_HIGH : PS5169_HPD_LOW;
         UCHAR cur40 = 0;
+        UCHAR curA0 = 0;
+        UCHAR curA1 = 0;
+        BOOLEAN haveCur40 = NT_SUCCESS(PipaSpbReadReg(c, PS5169_REG_MODE, &cur40));
+        BOOLEAN haveCurA0 = NT_SUCCESS(PipaSpbReadReg(c, PS5169_REG_CFG_A0, &curA0));
+        BOOLEAN haveCurA1 = NT_SUCCESS(PipaSpbReadReg(c, PS5169_REG_CFG_A1, &curA1));
 
-        if (!NT_SUCCESS(PipaSpbReadReg(c, PS5169_REG_MODE, &cur40)) || cur40 != target40) {
-            st = PipaSpbWriteReg(c, PS5169_REG_MODE, target40);
+        /* Break-before-make when switching between active USB3 / DP 2-lane / DP 4-lane / flip modes */
+        if (!haveCur40 || cur40 != target40) {
+            if (!haveCur40 || cur40 != PS5169_MODE_SAFE) {
+                (VOID)PipaSpbWriteReg(c, PS5169_REG_CFG_A1, PS5169_HPD_LOW);
+                st = PipaSpbWriteReg(c, PS5169_REG_MODE, PS5169_MODE_SAFE);
+                if (!NT_SUCCESS(st)) {
+                    c->lastError = st;
+                    return st;
+                }
+                KeStallExecutionProcessor(100);
+            }
+
+            st = PipaSpbWriteReg(c, PS5169_REG_CFG_A0, targetA0);
             if (!NT_SUCCESS(st)) {
                 c->lastError = st;
                 return st;
             }
+
+            if (target40 != PS5169_MODE_SAFE) {
+                st = PipaSpbWriteReg(c, PS5169_REG_MODE, target40);
+                if (!NT_SUCCESS(st)) {
+                    c->lastError = st;
+                    return st;
+                }
+            }
+
+            st = PipaSpbWriteReg(c, PS5169_REG_CFG_A1, targetA1);
+            if (!NT_SUCCESS(st)) {
+                c->lastError = st;
+                return st;
+            }
+        } else {
+            /* Keep AUX and HPD aligned even when mode register 0x40 already matches */
+            if (!haveCurA0 || curA0 != targetA0) {
+                st = PipaSpbWriteReg(c, PS5169_REG_CFG_A0, targetA0);
+                if (!NT_SUCCESS(st)) {
+                    c->lastError = st;
+                    return st;
+                }
+            }
+            if (!haveCurA1 || curA1 != targetA1) {
+                st = PipaSpbWriteReg(c, PS5169_REG_CFG_A1, targetA1);
+                if (!NT_SUCCESS(st)) {
+                    c->lastError = st;
+                    return st;
+                }
+            }
         }
+        c->hpdAsserted = PipaIsDpMode(mode);
     } else {
         return STATUS_DEVICE_CONFIGURATION_ERROR;
     }
@@ -838,6 +941,69 @@ static NTSTATUS PipaApplyModeLocked(_In_ PDEV_CTX c, _In_ PIPAUSBC_MODE mode)
     c->lastError = STATUS_SUCCESS;
     (VOID)PipaRefreshSnapshotLocked(c);
     return STATUS_SUCCESS;
+}
+
+/* Caller holds c->lock at PASSIVE_LEVEL. */
+_IRQL_requires_max_(PASSIVE_LEVEL)
+static NTSTATUS PipaSetPs5169HpdLocked(_In_ PDEV_CTX c, _In_ PIPAUSBC_HPD_STATE hpdState)
+{
+    NTSTATUS st;
+    LARGE_INTEGER delay;
+
+    if (c->chipKind != PIPAUSBC_CHIP_PS5169) {
+        return STATUS_NOT_SUPPORTED;
+    }
+    if (!c->hwReady || c->spb == NULL || !c->inD0) {
+        return STATUS_DEVICE_NOT_READY;
+    }
+
+    switch (hpdState) {
+    case PIPAUSBC_HPD_LOW:
+        st = PipaSpbWriteReg(c, PS5169_REG_CFG_A1, PS5169_HPD_LOW);
+        if (NT_SUCCESS(st)) {
+            c->hpdAsserted = FALSE;
+        }
+        break;
+    case PIPAUSBC_HPD_HIGH:
+        if (!PipaIsDpMode(c->currentMode)) {
+            return STATUS_INVALID_DEVICE_STATE;
+        }
+        st = PipaSpbWriteReg(c, PS5169_REG_CFG_A0, PS5169_AUX_ENABLE);
+        if (NT_SUCCESS(st)) {
+            st = PipaSpbWriteReg(c, PS5169_REG_CFG_A1, PS5169_HPD_HIGH);
+        }
+        if (NT_SUCCESS(st)) {
+            c->hpdAsserted = TRUE;
+        }
+        break;
+    case PIPAUSBC_HPD_IRQ_PULSE:
+        if (!PipaIsDpMode(c->currentMode)) {
+            return STATUS_INVALID_DEVICE_STATE;
+        }
+        st = PipaSpbWriteReg(c, PS5169_REG_CFG_A1, PS5169_HPD_LOW);
+        if (!NT_SUCCESS(st)) {
+            break;
+        }
+        if (KeGetCurrentIrql() == PASSIVE_LEVEL) {
+            delay.QuadPart = -10000LL; /* 1 ms IRQ_HPD pulse (DP spec: 0.5..1.0 ms) */
+            (VOID)KeDelayExecutionThread(KernelMode, FALSE, &delay);
+        } else {
+            KeStallExecutionProcessor(750);
+        }
+        st = PipaSpbWriteReg(c, PS5169_REG_CFG_A1, PS5169_HPD_HIGH);
+        if (NT_SUCCESS(st)) {
+            c->hpdAsserted = TRUE;
+        }
+        break;
+    default:
+        return STATUS_INVALID_PARAMETER;
+    }
+
+    c->lastError = st;
+    if (NT_SUCCESS(st)) {
+        (VOID)PipaRefreshSnapshotLocked(c);
+    }
+    return st;
 }
 
 static BOOLEAN PipaIsRegReadable(_In_ PIPAUSBC_CHIP_KIND kind, _In_ UCHAR reg)
@@ -963,7 +1129,10 @@ VOID PipaUsbcModeSyncWorkItem(WDFWORKITEM workItem)
     }
 
     WdfWaitLockAcquire(c->lock, NULL);
-    if (c->chipKind == PIPAUSBC_CHIP_PS5169 && c->enableAutoMode != 0u) {
+    if (c->chipKind == PIPAUSBC_CHIP_PS5169 &&
+        (c->enableAutoMode != 0u ||
+         targetMode == PIPAUSBC_MODE_AUDIO_ACCESSORY ||
+         targetMode == PIPAUSBC_MODE_SAFE)) {
         autoEnabled = TRUE;
         if (!c->inD0 || !c->hwReady || c->spb == NULL) {
             c->currentMode = targetMode;
@@ -1366,15 +1535,36 @@ NTSTATUS PipaUsbcD0Entry(WDFDEVICE dev, WDF_POWER_DEVICE_STATE prev)
     if (c->chipKind == PIPAUSBC_CHIP_PS5169 && c->hasSavedSuspendState) {
         c->currentMode = c->savedMode;
         c->modeInitialized = TRUE;
-        c->hasSavedSuspendState = FALSE;
         if (c->hwReady && c->spb != NULL) {
             eqSt = PipaRestorePs5169EqRegsLocked(c);
             applySt = PipaApplyModeLocked(c, c->currentMode);
+            if (NT_SUCCESS(applySt)) {
+                c->hasSavedSuspendState = FALSE;
+            }
         } else {
             applySt = STATUS_DEVICE_NOT_READY;
         }
         if (!NT_SUCCESS(eqSt) && NT_SUCCESS(applySt)) {
             c->lastError = eqSt;
+        }
+    } else if (c->chipKind == PIPAUSBC_CHIP_FSA4480 && c->hasSavedSuspendState) {
+        /* If an ACPI Notify updated currentMode while in D3 (pendingPeerSync), keep it; else restore savedMode */
+        if (!c->pendingPeerSync) {
+            c->currentMode = c->savedMode;
+        }
+        c->modeInitialized = TRUE;
+        if (c->hwReady && c->spb != NULL) {
+            applySt = PipaApplyModeLocked(c, c->currentMode);
+            if (NT_SUCCESS(applySt)) {
+                c->hasSavedSuspendState = FALSE;
+            }
+        } else {
+            applySt = STATUS_DEVICE_NOT_READY;
+        }
+        if (c->enableAutoMode != 0u && c->pendingPeerSync && NT_SUCCESS(applySt)) {
+            c->pendingPeerSync = FALSE;
+            syncMode = c->currentMode;
+            syncPeer = TRUE;
         }
     } else {
         if (!c->modeInitialized) {
@@ -1388,7 +1578,7 @@ NTSTATUS PipaUsbcD0Entry(WDFDEVICE dev, WDF_POWER_DEVICE_STATE prev)
                 if (c->enableAutoMode != 0u && havePeerMode) {
                     initMode = peerMode;
                 } else if ((c->readOkMask & (1u << 3)) != 0u) {
-                    initMode = PipaInferPs5169Mode(c->regsSnapshot[3]);
+                    initMode = PipaInferPs5169Mode(c->regsSnapshot[3], FALSE);
                 } else {
                     initMode = PIPAUSBC_MODE_USB_NORMAL;
                 }
@@ -1451,15 +1641,21 @@ NTSTATUS PipaUsbcD0Exit(WDFDEVICE dev, WDF_POWER_DEVICE_STATE targetState)
         if (!c->modeInitialized) {
             UCHAR cur40 = 0u;
             if (NT_SUCCESS(PipaSpbReadReg(c, PS5169_REG_MODE, &cur40))) {
-                c->currentMode = PipaInferPs5169Mode(cur40);
+                c->currentMode = PipaInferPs5169Mode(cur40, FALSE);
             }
             c->modeInitialized = TRUE;
         }
         c->savedMode = c->currentMode;
         c->hasSavedSuspendState = TRUE;
         PipaSavePs5169EqRegsLocked(c);
+        (VOID)PipaSpbWriteReg(c, PS5169_REG_CFG_A1, PS5169_HPD_LOW);
+        (VOID)PipaSpbWriteReg(c, PS5169_REG_CFG_A0, PS5169_AUX_DISABLE);
         st = PipaSpbWriteReg(c, PS5169_REG_MODE, PS5169_MODE_SAFE);
+        c->hpdAsserted = FALSE;
         c->lastError = st;
+    } else if (kind == PIPAUSBC_CHIP_FSA4480 && c->modeInitialized) {
+        c->savedMode = c->currentMode;
+        c->hasSavedSuspendState = TRUE;
     }
     savedMode = c->savedMode;
     WdfWaitLockRelease(c->lock);
@@ -1646,10 +1842,10 @@ VOID PipaUsbcEvtIoDeviceControl(
                 (VOID)PipaRefreshSnapshotLocked(c);
                 if (c->chipKind == PIPAUSBC_CHIP_PS5169) {
                     if (req.Reg == PS5169_REG_MODE) {
-                        c->currentMode = (req.Value == PS5169_MODE_SAFE)
-                            ? PIPAUSBC_MODE_SAFE
-                            : PipaInferPs5169Mode(req.Value);
+                        c->currentMode = PipaInferPs5169Mode(req.Value, TRUE);
                         c->modeInitialized = TRUE;
+                    } else if (req.Reg == PS5169_REG_CFG_A1) {
+                        c->hpdAsserted = ((req.Value & PS5169_HPD_HIGH) != 0u) ? TRUE : FALSE;
                     } else {
                         ULONG eqIdx;
                         for (eqIdx = 0; eqIdx < PS5169_EQ_REG_COUNT; eqIdx++) {
@@ -1665,11 +1861,21 @@ VOID PipaUsbcEvtIoDeviceControl(
                 } else if (c->chipKind == PIPAUSBC_CHIP_FSA4480 && c->enableAutoMode != 0u) {
                     if (req.Reg == FSA4480_REG_SWITCH_SETTINGS ||
                         req.Reg == FSA4480_REG_SWITCH_SELECT) {
-                        c->currentMode = PipaInferFsa4480Mode(
+                        PIPAUSBC_MODE prevMode = c->currentMode;
+                        PIPAUSBC_MODE inferred = PipaInferFsa4480Mode(
                             c->regsSnapshot[1],
                             c->regsSnapshot[2],
                             c->readOkMask,
                             TRUE);
+                        /* Preserve 4-lane DP if SBU stays enabled with matching orientation */
+                        if (prevMode == PIPAUSBC_MODE_DP_4LANE_NORMAL &&
+                            inferred == PIPAUSBC_MODE_USB_DP_2LANE_NORMAL) {
+                            inferred = PIPAUSBC_MODE_DP_4LANE_NORMAL;
+                        } else if (prevMode == PIPAUSBC_MODE_DP_4LANE_FLIP &&
+                                   inferred == PIPAUSBC_MODE_USB_DP_2LANE_FLIP) {
+                            inferred = PIPAUSBC_MODE_DP_4LANE_FLIP;
+                        }
+                        c->currentMode = inferred;
                         c->modeInitialized = TRUE;
                         syncMode = c->currentMode;
                         syncPeer = TRUE;
@@ -1687,6 +1893,82 @@ VOID PipaUsbcEvtIoDeviceControl(
         } else {
             LOG("IOCTL write reg=0x%02X val=0x%02X failed st=0x%08X",
                 (unsigned int)req.Reg, (unsigned int)req.Value, st);
+        }
+        break;
+    }
+
+    case IOCTL_PIPAUSBC_SET_HPD: {
+        PVOID inBuf = NULL;
+        size_t inLen = 0;
+        ULONG hpdState;
+
+        st = WdfRequestRetrieveInputBuffer(request, sizeof(ULONG), &inBuf, &inLen);
+        if (!NT_SUCCESS(st) || inLen < sizeof(ULONG)) {
+            if (NT_SUCCESS(st)) {
+                st = STATUS_BUFFER_TOO_SMALL;
+            }
+            break;
+        }
+        hpdState = *(const ULONG *)inBuf;
+
+        WdfWaitLockAcquire(c->lock, NULL);
+        st = PipaSetPs5169HpdLocked(c, (PIPAUSBC_HPD_STATE)hpdState);
+        WdfWaitLockRelease(c->lock);
+
+        if (NT_SUCCESS(st)) {
+            PipaFlushStateToRegistry(dev, c);
+        } else {
+            LOG("IOCTL set HPD=%lu failed st=0x%08X", hpdState, st);
+        }
+        break;
+    }
+
+    case IOCTL_PIPAUSBC_SET_AUDIO_MODE: {
+        PVOID inBuf = NULL;
+        size_t inLen = 0;
+        ULONG reqAudio;
+        PIPAUSBC_MODE targetMode;
+
+        st = WdfRequestRetrieveInputBuffer(request, sizeof(ULONG), &inBuf, &inLen);
+        if (!NT_SUCCESS(st) || inLen < sizeof(ULONG)) {
+            if (NT_SUCCESS(st)) {
+                st = STATUS_BUFFER_TOO_SMALL;
+            }
+            break;
+        }
+        reqAudio = *(const ULONG *)inBuf;
+        if (reqAudio >= (ULONG)PIPAUSBC_AUDIO_MODE_MAX) {
+            st = STATUS_INVALID_PARAMETER;
+            break;
+        }
+
+        if (c->chipKind != PIPAUSBC_CHIP_FSA4480) {
+            st = STATUS_NOT_SUPPORTED;
+            break;
+        }
+
+        targetMode = (reqAudio == (ULONG)PIPAUSBC_AUDIO_OFF)
+            ? PIPAUSBC_MODE_USB_NORMAL
+            : PIPAUSBC_MODE_AUDIO_ACCESSORY;
+
+        /* Isolate peer PS5169 into SAFE before engaging analog audio switches */
+        if (targetMode == PIPAUSBC_MODE_AUDIO_ACCESSORY) {
+            PipaUsbcSignalPeerModeSync(PIPAUSBC_MODE_AUDIO_ACCESSORY);
+        }
+
+        WdfWaitLockAcquire(c->lock, NULL);
+        c->audioMode = (PIPAUSBC_AUDIO_MODE)reqAudio;
+        st = PipaApplyModeLocked(c, targetMode);
+        WdfWaitLockRelease(c->lock);
+
+        if (NT_SUCCESS(st)) {
+            PipaFlushStateToRegistry(dev, c);
+            if (targetMode != PIPAUSBC_MODE_AUDIO_ACCESSORY) {
+                PipaUsbcSignalPeerModeSync(targetMode);
+            }
+            LOG("IOCTL set audioMode=%lu -> mode=%ws", reqAudio, PipaModeName(targetMode));
+        } else {
+            LOG("IOCTL set audioMode=%lu failed st=0x%08X", reqAudio, st);
         }
         break;
     }

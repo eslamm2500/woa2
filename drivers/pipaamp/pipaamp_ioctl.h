@@ -62,12 +62,47 @@ typedef enum _PIPAAMP_STATE {
     CTL_CODE(FILE_DEVICE_PIPAAMP, 0x803, METHOD_BUFFERED, FILE_READ_ACCESS)
 
 /*
+ * AW88261 hardware volume attenuation scale (SYSCTRL2[9:0], 0.125 dB per step).
+ * Higher value = greater attenuation (quieter). 0 = 0.0 dB full scale.
+ */
+#define PIPAAMP_VOL_MAX_ATTEN           0x03FFu /* 1023 * 0.125 dB = -127.875 dB */
+#define PIPAAMP_VOL_DEFAULT_MIN_ATTEN   0x0060u /* 96 * 0.125 dB = -12.0 dB safe floor */
+#define PIPAAMP_VOL_STEP_MILLI_DB       125u    /* 0.125 dB per step */
+
+/*
  * IOCTL_PIPAAMP_SET_VOLUME
- *   Input:  ULONG volume attenuation in 0.125 dB steps (clamped to 0..0x03FF).
+ *   Input:  ULONG volume attenuation in 0.125 dB steps (clamped to [MinVolAtten, 0x03FF]).
  *   Output: Optional PIPAAMP_STATUS if outputBufferLength >= sizeof(PIPAAMP_STATUS).
  */
 #define IOCTL_PIPAAMP_SET_VOLUME \
     CTL_CODE(FILE_DEVICE_PIPAAMP, 0x804, METHOD_BUFFERED, FILE_WRITE_ACCESS)
+
+/*
+ * IOCTL_PIPAAMP_GET_VOLUME
+ *   Input:  None.
+ *   Output: PIPAAMP_VOLUME_STATE (current attenuation, enforced MinVolAtten floor, mute state).
+ */
+#define IOCTL_PIPAAMP_GET_VOLUME \
+    CTL_CODE(FILE_DEVICE_PIPAAMP, 0x805, METHOD_BUFFERED, FILE_READ_ACCESS)
+
+#define PIPAAMP_MAX_PROFILES            8u
+#define PIPAAMP_PROFILE_NAME_LEN        16u
+
+/*
+ * IOCTL_PIPAAMP_GET_PROFILE
+ *   Input:  None.
+ *   Output: PIPAAMP_PROFILE_STATE (active 0-based profile index, count, ACF IDs & names).
+ */
+#define IOCTL_PIPAAMP_GET_PROFILE \
+    CTL_CODE(FILE_DEVICE_PIPAAMP, 0x806, METHOD_BUFFERED, FILE_READ_ACCESS)
+
+/*
+ * IOCTL_PIPAAMP_SET_PROFILE
+ *   Input:  ULONG 0-based profile index (0 .. ProfileCount - 1).
+ *   Output: Optional PIPAAMP_PROFILE_STATE if outputBufferLength >= sizeof(PIPAAMP_PROFILE_STATE).
+ */
+#define IOCTL_PIPAAMP_SET_PROFILE \
+    CTL_CODE(FILE_DEVICE_PIPAAMP, 0x807, METHOD_BUFFERED, FILE_WRITE_ACCESS)
 
 typedef struct _PIPAAMP_STATUS {
     ULONG StructSize;       /* sizeof(PIPAAMP_STATUS) */
@@ -92,7 +127,26 @@ typedef struct _PIPAAMP_STATUS {
     ULONG LastI2cStatus;    /* Last NTSTATUS from SPB I2C transaction */
     ULONG CurrentVolAtten;  /* Current AW88261 SYSCTRL2[9:0] volume attenuation (0..0x03FF) */
     ULONG FaultRecoveries;  /* Bounded auto-recovery cycles triggered by fault IRQs */
+    ULONG MinVolAtten;      /* Enforced safety attenuation floor (0..0x03FF, default 0x0060) */
 } PIPAAMP_STATUS, *PPIPAAMP_STATUS;
+
+typedef struct _PIPAAMP_VOLUME_STATE {
+    ULONG StructSize;       /* sizeof(PIPAAMP_VOLUME_STATE) */
+    ULONG CurrentVolAtten;  /* Current AW88261 SYSCTRL2[9:0] volume attenuation (0..0x03FF) */
+    ULONG MinVolAtten;      /* Enforced safety attenuation floor (0..0x03FF, default 0x0060) */
+    ULONG MaxVolAtten;      /* Maximum attenuation (PIPAAMP_VOL_MAX_ATTEN = 0x03FF) */
+    ULONG Muted;            /* 1 if muted / powered down, 0 if active */
+    ULONG EnableSpeakerAmp; /* EnableSpeakerAmp registry setting (0 = locked muted) */
+} PIPAAMP_VOLUME_STATE, *PPIPAAMP_VOLUME_STATE;
+
+typedef struct _PIPAAMP_PROFILE_STATE {
+    ULONG StructSize;                                                   /* sizeof(PIPAAMP_PROFILE_STATE) */
+    ULONG ActiveProfile;                                                /* 0-based active profile index */
+    ULONG ProfileCount;                                                 /* Available profiles (1..PIPAAMP_MAX_PROFILES) */
+    ULONG ActiveAcfProfileId;                                           /* Raw Awinic ACF profile ID for ActiveProfile */
+    ULONG ProfileIds[PIPAAMP_MAX_PROFILES];                             /* Raw Awinic ACF profile IDs */
+    CHAR  ProfileNames[PIPAAMP_MAX_PROFILES][PIPAAMP_PROFILE_NAME_LEN]; /* Null-terminated ASCII labels */
+} PIPAAMP_PROFILE_STATE, *PPIPAAMP_PROFILE_STATE;
 
 typedef struct _PIPAAMP_REG_IO {
     ULONG Reg;              /* 8-bit register offset (0x00..0x7F) */

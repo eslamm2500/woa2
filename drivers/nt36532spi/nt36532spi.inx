@@ -51,6 +51,12 @@ ServiceType   = 1
 StartType     = 3
 ErrorControl  = 1
 ServiceBinary = %13%\nt36532spi.sys
+AddReg        = Nt_Params
+
+[Nt_Params]
+HKR, Parameters, PollFallbackOnly,  0x00010003, 0
+HKR, Parameters, EnableDt2w,        0x00010003, 0
+HKR, Parameters, PalmAreaThreshold, 0x00010003, 80
 
 [Nt_Inst.NT.Wdf]
 KmdfService = nt36532spi, Nt_Wdf

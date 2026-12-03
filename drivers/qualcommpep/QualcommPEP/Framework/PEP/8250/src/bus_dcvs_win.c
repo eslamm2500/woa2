@@ -1,4 +1,5 @@
-/* SM8250: BWMON targets/IRQs are still the 8845 ones - keep bus DCVS off. */
+/* SM8250: BWMON targets ported from sm8250.dtsi (0x090B6400 / 0x09091000);
+ * opt-in via BusDcvsEnable=1 (safe default 0). */
 #if defined(PEP_TARGET_8250)
 #define PEP_BWMON_DISABLE_DEFAULT 1u
 #define PEP_LAGG_DEFAULT 0u
@@ -280,8 +281,15 @@ NTSTATUS bus_dcvs_prepare(WDFDEVICE dev, WDFCMRESLIST raw, WDFCMRESLIST translat
     WDF_DPC_CONFIG dpc_config;
     bus_dcvs_t* owner;
     NTSTATUS status;
-    if (!ctx || ctx->is_control_dev || setting(dev, L"DisableBWMonBusDCVS", PEP_BWMON_DISABLE_DEFAULT))
+    if (!ctx || ctx->is_control_dev)
         return STATUS_SUCCESS;
+#if defined(PEP_TARGET_8250)
+    if (registry_query_u_long(L"BusDcvsEnable", 0u) == 0u)
+        return STATUS_SUCCESS;
+#else
+    if (setting(dev, L"DisableBWMonBusDCVS", PEP_BWMON_DISABLE_DEFAULT))
+        return STATUS_SUCCESS;
+#endif
     if (ctx->bus_dcvs || !raw || !translated ||
         WdfCmResourceListGetCount(raw) != WdfCmResourceListGetCount(translated))
         return STATUS_INVALID_DEVICE_STATE;
@@ -424,7 +432,7 @@ VOID bus_dcvs_start(WDFDEVICE dev)
             --started;
         }
     }
-    if (started && setting(dev, L"EnableLaggBwmon", PEP_LAGG_DEFAULT)) {
+    if (started && lagg_base != 0u && setting(dev, L"EnableLaggBwmon", PEP_LAGG_DEFAULT)) {
         address.QuadPart = lagg_base;
         if (!owner->lagg_map)
             owner->lagg_map = MmMapIoSpaceEx(address, 0x400u, PAGE_READWRITE | PAGE_NOCACHE);

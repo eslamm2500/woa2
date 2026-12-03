@@ -23,6 +23,8 @@ static const clock_window_t windows[CLOCK_CTL_COUNT] = {
     {UINT64_C(0x0AF00000), 0u, 0x10000u},
     {0u, 0u, 0u},
     {UINT64_C(0x0ABF0000), 0u, 0x10000u},
+    /* SM8250: CAMCC @ 0x0AD00000 (sm8250.dtsi camcc@ad00000, read-only catalog until MMCX/cam bring-up). */
+    {UINT64_C(0x0AD00000), 0u, 0x10000u},
 };
 
 const clock_window_t* clock_window_get(uint32_t controller)

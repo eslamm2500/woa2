@@ -8,7 +8,7 @@ extern "C" {
 #endif
 
 #define MOLOKAI_CPU_CNT 8u
-#define MOLOKAI_DOMAIN_CNT 2u
+#define MOLOKAI_DOMAIN_CNT 3u
 #define MOLOKAI_MAX_LEVEL_CNT SCMI_PERF_MAX_LEVELS
 
 /* Firmware operating points and platform policy limits. */

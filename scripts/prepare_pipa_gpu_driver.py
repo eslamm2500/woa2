@@ -46,6 +46,22 @@ GPU_DEP_DIRS = (
     "Subsystems/CombinedSubsystem",
 )
 
+# SoftwareComponent packages referenced by qcdx8250.inf AddComponent (no .sys file, DLLs only)
+GPU_SWC_DIRS = (
+    "Graphics/QDCM",
+)
+
+REQUIRED_QCDX_VIDEO_AND_UMD = (
+    "qcdx11arm64xum8250.dll",
+    "qcdx12arm64xum8250.dll",
+    "qcvk_icd_arm64x.json",
+    "qcvkarm64xum.dll",
+    "OpenCL_adreno.dll",
+    "qcvidencarm64xmfth2648250.dll",
+    "qcvidencarm64xmfthevc8250.dll",
+    "qcvidencarm64xum8250.dll",
+)
+
 PIPA_PANEL_GOP_HANDOFF_REG = """Windows Registry Editor Version 5.00\r
 \r
 ; Xiaomi Pad 6 (pipa / SM8250-AC) GPU, Dual-DSI Panel & UEFI GOP Handoff Tweaks\r
@@ -72,8 +88,14 @@ PIPA_PANEL_GOP_HANDOFF_REG = """Windows Registry Editor Version 5.00\r
 [HKEY_LOCAL_MACHINE\\SYSTEM\\CurrentControlSet\\Services\\QCDX\\Parameters]\r
 "KeepUefiBuffer"=dword:00000001\r
 "ForceSeamlessBootTransition"=dword:00000001\r
+; Keep external DP disabled during initial Stage 5a panel bring-up; set to 0 when testing USB-C DP Alt-Mode.\r
 "DisableExternal"=dword:00000001\r
 "DisableMPO"=dword:00000000\r
+"MPORotationSupported"=dword:00000001\r
+"EnableIndependentFlip"=dword:00000001\r
+; Ensure Venus hardware video decode/encode MFTs (qcvss8250.mbn + qcvidenc*) stay enabled.\r
+"DisableVideo"=dword:00000000\r
+"allowDrmAbove1080p"=dword:00000001\r
 \r
 [HKEY_LOCAL_MACHINE\\SYSTEM\\CurrentControlSet\\Services\\QCDX\\Miniport\\PanelOverride]\r
 "Width"=dword:00000708\r
@@ -84,9 +106,15 @@ PIPA_PANEL_GOP_HANDOFF_REG = """Windows Registry Editor Version 5.00\r
 ; 120 Hz Q16.16 = 0x00780000 (60 Hz = 0x003c0000, 144 Hz = 0x00900000)\r
 "DSIRefreshRate"=dword:00780000\r
 "DSIDynamicRefreshRates"="60,120,144"\r
+"DSIDSCEnable"=dword:00000001\r
+"DSILanes"=dword:00000004\r
 "DisableDCVS"=dword:00000000\r
 "DisableCABL0"=dword:00000001\r
 "DisableSBC0"=dword:00000001\r
+\r
+[HKEY_LOCAL_MACHINE\\SYSTEM\\CurrentControlSet\\Services\\QCDX\\Miniport\\BACKLIGHT]\r
+; Backlight is driven externally via I2C KTZ8866 (ktz8866.sys / \\\\.\\PipaBacklight), not PMIC WLED/PWM.\r
+"BacklightType"=dword:00000000\r
 \r
 [HKEY_LOCAL_MACHINE\\SYSTEM\\CurrentControlSet\\Services\\QCDX\\Miniport\\DISPLAY\\Config]\r
 "PanelCfg1BrightnessMinLuminance"=dword:000000c8\r
@@ -249,6 +277,7 @@ def stage_qcdx8250(fw_dir: str, kona_root: str, out_dir: str) -> str:
     zap_mdt = os.path.join(fw_dir, "gpu", "a650_zap.mdt")
     zap_elf = os.path.join(fw_dir, "gpu", "a650_zap.elf")
     venus_mdt = os.path.join(fw_dir, "video", "venus.mdt")
+    venus_ref_mbn = os.path.join(fw_dir, "video", "qcvss8250.mbn")
     for req in (zap_mdt, venus_mdt):
         if not os.path.isfile(req):
             raise FileNotFoundError(f"Missing Xiaomi split firmware header: {req}")
@@ -291,6 +320,14 @@ def stage_qcdx8250(fw_dir: str, kona_root: str, out_dir: str) -> str:
             )
         print(f"Verified qcdxkmsuc8250.mbn SHA-256 matches a650_zap.elf ({zap_sha})")
 
+    if os.path.isfile(venus_ref_mbn):
+        ref_sha = sha256_file(venus_ref_mbn)
+        if venus_sha != ref_sha:
+            raise RuntimeError(
+                f"SHA-256 mismatch for qcvss8250.mbn ({venus_sha}) vs {venus_ref_mbn} ({ref_sha})"
+            )
+        print(f"Verified qcvss8250.mbn SHA-256 matches reference ({venus_sha})")
+
     if zap_sha == orig_hashes["qcdxkmsuc8250.mbn"]:
         raise RuntimeError("qcdxkmsuc8250.mbn still matches original Kona hash after squash")
     if venus_sha == orig_hashes["qcvss8250.mbn"]:
@@ -328,6 +365,18 @@ def stage_gpu_deps(kona_root: str, out_dir: str) -> str:
         copied = copy_dir_files(src_dir, dst_dir)
         print(f"Staged _DEP {rel} ({copied} files, INFs={infs}) -> {dst_dir}")
 
+    for rel in GPU_SWC_DIRS:
+        src_dir = os.path.join(drivers_root, rel)
+        if not os.path.isdir(src_dir):
+            print(f"Note: optional SoftwareComponent directory not found: {src_dir}")
+            continue
+        infs = [n for n in os.listdir(src_dir) if n.lower().endswith(".inf")]
+        if not infs:
+            raise RuntimeError(f"No .inf file found in SoftwareComponent directory: {src_dir}")
+        dst_dir = os.path.join(deps_dst, rel)
+        copied = copy_dir_files(src_dir, dst_dir)
+        print(f"Staged SWC {rel} ({copied} entries, INFs={infs}) -> {dst_dir}")
+
     return deps_dst
 
 
@@ -358,7 +407,7 @@ def verify_staged_outputs(qcdx_dst: str, deps_dst: str, zap_dst: str) -> None:
         "pipa_panel_gop_handoff.reg",
         "resign_qcdx8250_win.ps1",
     )
-    for name in required_qcdx:
+    for name in required_qcdx + REQUIRED_QCDX_VIDEO_AND_UMD:
         p = os.path.join(qcdx_dst, name)
         if not os.path.isfile(p) or os.path.getsize(p) == 0:
             raise RuntimeError(f"Staged file missing or empty: {p}")
@@ -375,6 +424,18 @@ def verify_staged_outputs(qcdx_dst: str, deps_dst: str, zap_dst: str) -> None:
             raise RuntimeError(f"No .inf in staged _DEP dir: {d}")
         if not any(f.lower().endswith(".sys") for f in files):
             raise RuntimeError(f"No .sys in staged _DEP dir: {d}")
+
+    for rel in GPU_SWC_DIRS:
+        d = os.path.join(deps_dst, rel)
+        if not os.path.isdir(d):
+            continue
+        all_files = []
+        for _, _, fnames in os.walk(d):
+            all_files.extend(fnames)
+        if not any(f.lower().endswith(".inf") for f in all_files):
+            raise RuntimeError(f"No .inf in staged SWC dir: {d}")
+        if not any(f.lower().endswith(".dll") for f in all_files):
+            raise RuntimeError(f"No .dll in staged SWC dir: {d}")
 
     if not os.path.isdir(zap_dst):
         raise RuntimeError(f"Staged Zap firmware dir missing: {zap_dst}")

@@ -19,8 +19,8 @@ This guide documents the end-to-end architecture, preparation, offline deploymen
    - Qualcomm Kona BSP's `Extensions\Subsystems\Audio\qcadsp8250.mbn` uses Kona test/MTP signing and fails Xiaomi `pipa` TrustZone PIL authentication.
    - Always generate Xiaomi-signed `staged_drivers\audio_pipa\` using [`scripts/prepare_pipa_audio_driver.py`](../scripts/prepare_pipa_audio_driver.py) and re-sign `qcsubsys_ext_adsp8250.cat` on Windows with `resign_adsp_ext_win.ps1` before injecting.
 3. **Speaker Amplifier Gain & Thermal Safety**:
-   - [`drivers/pipaamp/pipaamp.c`](../drivers/pipaamp/pipaamp.c) enforces a safe initial volume cap (`InitialVolAtten = 0x60` = `-12.0 dB` attenuation default) when loading either `aw882xx_acf.bin` or the fallback register sequence.
-   - To keep all four speaker amplifiers powered down/muted while debugging ADSP/TDM clocks first, deploy with `-EnableSpeakerAmp 0` (Windows) or `--enable-speaker-amp 0` (Linux).
+   - [`drivers/pipaamp/pipaamp.c`](../drivers/pipaamp/pipaamp.c) enforces a kernel-level safety attenuation floor (`MinVolAtten = 0x60` = `-12.0 dB` default, and `InitialVolAtten >= MinVolAtten`) both during ACF/fallback initialization and on every runtime `IOCTL_PIPAAMP_SET_VOLUME` request.
+   - To keep all four speaker amplifiers powered down/muted while debugging ADSP/TDM clocks first, deploy with `-EnableSpeakerAmp 0` (Windows) or `--enable-speaker-amp 0` (Linux); `pipaamp.sys` rejects runtime unmute IOCTLs (`STATUS_ACCESS_DENIED`) while `EnableSpeakerAmp = 0`.
 4. **Never commit proprietary binaries** (`.mbn`, `.bin`, `.so*`, `.cat`, `.sys`, `.pfx`, `.tgz`) inside `woa-pipa/`. Keep `pipa_firmware/`, `kona_bsp/`, `artifacts/`, and `staged_drivers/` strictly outside the repository.
 5. **Snapshot & Rollback**:
    - `phase14_audio.ps1` backs up the full `Windows\System32\config` hive directory before modifying offline registry state (`LAST_CONFIG_SNAPSHOT.txt`). To restore after a failed test boot, enter UEFI Mass Storage mode and run `scripts\windows\RUN_PHASE5_UNDO2.bat`.
@@ -85,11 +85,14 @@ Optional overrides:
 
 What the script executes and verifies:
 1. Extracts `adsp.mdt`, `adsp.b00..adsp.b18` (19 segments), and protection-domain JSONs (`adspr.jsn`, `adspua.jsn`) into `<woa-root>/pipa_firmware/adsp/`.
-2. Backs up original Kona `Extensions/Subsystems/Audio/{qcadsp8250.mbn,qcsubsys_ext_adsp8250.cat,ADSP/*}` into `<woa-root>/staged_drivers/kona_orig_mbn/` without touching GPU backups (`qcdxkmsuc8250.mbn`, `qcvss8250.mbn`).
-3. Stages `<woa-root>/staged_drivers/audio_pipa/`:
+2. Validates `pipa_firmware/misc/aw882xx_acf.bin` (`AW_ACF_MAGIC_ID 0x0A15F908`, `CRC-8` poly `0x8C`, 32-bit chunk byte-sum, and `AW88261` `DATA_TYPE_REG` / `PROFILE_MUSIC` entries for all 4 channels `0..3`).
+3. Backs up original Kona `Extensions/Subsystems/Audio/{qcadsp8250.mbn,qcsubsys_ext_adsp8250.inf,qcsubsys_ext_adsp8250.cat,ADSP/*}` into `<woa-root>/staged_drivers/kona_orig_mbn/` without touching GPU backups (`qcdxkmsuc8250.mbn`, `qcvss8250.mbn`).
+4. Stages `<woa-root>/staged_drivers/audio_pipa/`:
    - Copies `kona_bsp/Extensions/Subsystems/Audio/` (`qcsubsys_ext_adsp8250.inf`, `ADSP/` 34 modules).
-   - Squashes `pipa_firmware/adsp/adsp.mdt` via [`scripts/pil_squash.py`](../scripts/pil_squash.py) into `staged_drivers/audio_pipa/qcadsp8250.mbn` (`ELF32`, 20 segments, `validate_elf` verified) and confirms its SHA-256 (`05345c36...`) differs from Kona's original `qcadsp8250.mbn` (`024de474...`).
+   - Squashes `pipa_firmware/adsp/adsp.mdt` via [`scripts/pil_squash.py`](../scripts/pil_squash.py) into `staged_drivers/audio_pipa/qcadsp8250.mbn` (`ELF32`, 20 segments, `PT_LOAD` `0x89500000..0x8BA00000`, `0x2500000` = 37 MiB span) and confirms its SHA-256 (`05345c36...`) differs from Kona's original `qcadsp8250.mbn` (`024de474...`, 26 MiB).
+   - **Patches `MemoryReservation` in staged `qcsubsys_ext_adsp8250.inf`** from Kona's `0x1a00000` (26 MiB) to **`0x2500000` (37 MiB)** so `qcpil8250.sys` reserves enough PIL memory for Xiaomi `pipa`'s larger ADSP ELF.
    - Copies `pipa_firmware/misc/aw882xx_acf.bin` -> `staged_drivers/audio_pipa/aw882xx_acf.bin`.
+   - Audits Kona BSP WCD9380 / `VA_MACRO` DMIC / ACDB (`qcacsp_mtp8250.inf` + `*_cal.acdb`) / PDR (`qcpdsr.inf`) readiness and writes `staged_drivers/audio_pipa/audio_staging_manifest.json`.
    - Generates `staged_drivers/audio_pipa/resign_adsp_ext_win.ps1`.
 
 ### Re-signing `qcsubsys_ext_adsp8250.cat` on Windows (Mandatory Before DISM Injection)
@@ -124,12 +127,26 @@ Ensure the UEFI `pipa_k-DSDT.aml` inside `Mu-pipa-qpep8250.img` (built by [`.git
 - Binds `ACPI\PIPA8826` (`_UID 0..3`), evaluates `_UID` / `_DSD` via `IOCTL_ACPI_EVAL_METHOD` with safe table fallback.
 - Pulses each amp's active-high reset pin (`GpioIo` with direct SM8250 multi-tile TLMM fallback) and uses 16-bit big-endian ResHub SPB I2C transfers at `PASSIVE_LEVEL` under `WDFWAITLOCK` to probe `AW88261` `ID` (`0x00` -> `0x2013` / `0x2113`).
 - Reads and validates `\SystemRoot\System32\drivers\aw882xx_acf.bin` (`AW_ACF_MAGIC_ID 0x0A15F908`, `CRC-8` poly `0x8C`, chunk byte-sum) for matching `DevAddr`/`DevIndex` and music profile (`0`); falls back to a safe Linux `aw88261.c` `TERTIARY_TDM_RX_0` register table (`rx_slot` `0` or `1`) if absent or invalid.
-- Applies `InitialVolAtten` (`0x60` = `-12.0 dB` default cap) and honors `EnableSpeakerAmp` (`1` default, `0` keeps muted/powered down) read from Device Parameters or `Services\pipaamp\Parameters`.
+- Applies `MinVolAtten` (`0x60` = `-12.0 dB` default safety floor) and `InitialVolAtten` (clamped `>= MinVolAtten`), honors `EnableSpeakerAmp` (`1` default, `0` locks muted and rejects unmute IOCTLs with `STATUS_ACCESS_DENIED`), and preserves runtime volume & mute state across D3->D0 resume and fault auto-recovery until `IOCTL_PIPAAMP_REINIT`.
 - **`PipaAmpEvtInterruptWorkItem` Fault Decoding & Bounded Auto-Recovery**: decodes `AW88261` `SYSST` (`0x01`) / `SYSINT` (`0x02`) faults (`OVP`/`UVLO`/`OTW`/`OCP`/`BSTOC`/`NOCLK` into `PIPAAMP_FAULT_*` flags) and, if a fault latches the amp off while `EnableSpeakerAmp=1` and `!Muted`, performs rate-limited recovery (reset + re-apply ACF/fallback at most once per 5 seconds), incrementing `FaultRecoveries`.
 - Publishes live telemetry under `Enum\ACPI\PIPA8826\<instance>\Device Parameters`:
-  `AmpChipName`, `Uid`, `ChipId`, `I2cAddr`, `Channel`, `RxSlot`, `ResetGpio`, `AcfLoaded`, `AcfRegCount`, `AmpState`, `Muted`, `EnableSpeakerAmp`, `CurrentVolAtten`, `FaultRecoveries`, `SysSt`, `IntStatus`, `SysCtrl`, `SysCtrl2`, `I2sCtrl1`, `I2sCtrl2`, `IrqCount`, `LastI2cStatus`.
+  `AmpChipName`, `Uid`, `ChipId`, `I2cAddr`, `Channel`, `RxSlot`, `ResetGpio`, `AcfLoaded`, `AcfRegCount`, `AmpState`, `Muted`, `EnableSpeakerAmp`, `CurrentVolAtten`, `MinVolAtten`, `FaultRecoveries`, `SysSt`, `IntStatus`, `SysCtrl`, `SysCtrl2`, `I2sCtrl1`, `I2sCtrl2`, `IrqCount`, `LastI2cStatus`.
 - Exposes `\\.\PipaAmp0..3` and `GUID_DEVINTERFACE_PIPA_AMP` (`{88261001-7069-4B74-9301-50495041414D}`, defined in [`drivers/pipaamp/pipaamp_ioctl.h`](../drivers/pipaamp/pipaamp_ioctl.h)) with buffered IOCTLs:
-  `IOCTL_PIPAAMP_GET_STATUS` (`0x800`), `IOCTL_PIPAAMP_SET_MUTE` (`0x801`), `IOCTL_PIPAAMP_REINIT` (`0x802`), `IOCTL_PIPAAMP_READ_REG` (`0x803`), and `IOCTL_PIPAAMP_SET_VOLUME` (`0x804`, clamps `0..0x03FF` into `AW_REG_SYSCTRL2` `0x05`, updates `CurrentVolAtten`, and persists across fault auto-recovery until `IOCTL_PIPAAMP_REINIT`).
+  `IOCTL_PIPAAMP_GET_STATUS` (`0x800`), `IOCTL_PIPAAMP_SET_MUTE` (`0x801`), `IOCTL_PIPAAMP_REINIT` (`0x802`), `IOCTL_PIPAAMP_READ_REG` (`0x803`), `IOCTL_PIPAAMP_SET_VOLUME` (`0x804`, clamps `[MinVolAtten, 0x03FF]` into `AW_REG_SYSCTRL2` `0x05`), and `IOCTL_PIPAAMP_GET_VOLUME` (`0x805`, read-only `PIPAAMP_VOLUME_STATE` query returning `CurrentVolAtten`, `MinVolAtten`, `MaxVolAtten`, `Muted`, and `EnableSpeakerAmp`).
+
+### 3.3 Windows Volume & Mute Sync Bridge (`tools/pipa-audio-sync/`)
+
+Because the four AW88261 amplifiers are managed out-of-band over I2C by `pipaamp.sys`, [`tools/pipa-audio-sync/`](../tools/pipa-audio-sync/README.md) provides a standalone, zero-dependency Win32 C++17 bridge (`pipa-audio-sync.exe`) that synchronizes Windows master volume and mute state into `\\.\PipaAmp0..3`:
+- Uses Core Audio `IMMDeviceEnumerator` + `IAudioEndpointVolumeCallback` + `IMMNotificationClient` (automatically re-binds when the default render endpoint changes, with 15 ms drag coalescing).
+- Maps Windows master scalar (`0..100%`) through a logarithmic curve (`-20 * log10(scalar)`, default `48 dB` range) into AW88261 `0.125 dB` attenuation steps, strictly clamped at or above each amp's kernel `MinVolAtten` floor.
+- Sets attenuation *before* unmuting (and mutes *before* parking attenuation at max `0x03FF`) to prevent pops, and skips unmuting any amp where `EnableSpeakerAmp = 0`.
+- Build with `msbuild tools\pipa-audio-sync\pipa_audio_sync.vcxproj /p:Configuration=Release /p:Platform=ARM64` and install on the tablet as an Administrator:
+  ```powershell
+  powershell.exe -NoProfile -ExecutionPolicy Bypass -File tools\pipa-audio-sync\install_pipa_audio_sync.ps1 -Mode Service
+  # Or inspect live status / test interactively:
+  pipa-audio-sync.exe --status
+  pipa-audio-sync.exe --watch --verbose
+  ```
 
 ---
 
@@ -245,3 +262,27 @@ Run `C:\woa_pipa_check\dump_audio.cmd` as Administrator on the tablet (or inspec
 4. **`audio_services_status.txt`**: Verifies `qcsubsys`, `qcslimbus`, `qcadcm`, `qcauddev`, `QCAUD`, `qcadsprpc`, `qcadsprpcd`, `pipaamp`, `Audiosrv`, and `AudioEndpointBuilder` are `RUNNING`.
 5. **`audio_cim_sound.txt` & `audio_pnp_audioendpoint.txt`**: Confirms active `Win32_SoundDevice` entries and Windows Audio Endpoints (`Speakers` / `Headphones` / `Microphone`).
 6. **`audio_problem_devices.txt` & `audio_pnp_events.txt`**: Confirms zero audio/I2C/PIL PnP problem codes (`Code 10` / `Code 28` / `Code 43`) and zero Kernel-PnP/KMDF startup errors.
+
+### 6.3 WCD9380 + `VA_MACRO` DMIC Microphone Readiness & On-Hardware Verification
+
+Hardware topology from `ref_linux/sm8250-xiaomi-pipa-pipamainline.dts`:
+- **WCD9380 Codec (`wcd938x`)**: Active-low reset on `TLMM GPIO 32`, powered by `vreg_s4a_1p8` + `vreg_bob` (`MICBIAS1..4` = `2.75 V`), enumerated on SoundWire **`SWR1`** (`wcd9380-rx@0,4` -> `RX_CODEC_DMA_RX_0`) and **`SWR2`** (`wcd9380-tx@0,3` -> `TX_CODEC_DMA_TX_3`), with `AMIC1..4` routed to `MIC BIAS1..3`.
+- **`VA_MACRO` (`&vamacro`) DMIC Dependency**: Configured at `4.8 MHz` (`qcom,dmic-sample-rate = 4800000`, `vdd-micb-supply = vreg_bob`). Even when capture uses WCD9380 `AMIC`s, `VA_MACRO` must remain enabled on `pipa` or WCD9380 capture will fault/crash.
+- **Required Windows Driver & ACDB Stack**:
+  1. `qcauddev8250.inf` + `qcauddev_ext8250.inf` (`ADCM\QCOM2525`, `AUDD\QCOM2537` MBHC, `SwrSleep=0`, `WcdInstanceOffset=0`).
+  2. `qcaudminiport_Base8250.inf` + `qcaudminiportMTP_Extension8250.inf` (`AUDD\QCOM252C` exposing `WaveMicIn`, `WaveMicArray1`, `WaveMicHeadset`, and `WaveSpeaker`).
+  3. `qcacsp_mtp8250.inf` (`Extensions\Audio\ACDB\MTP\` — installs `Codec_cal.acdb`, `General_cal.acdb`, `Global_cal.acdb`, `Handset_cal.acdb`, `Headset_cal.acdb`, `Speaker_cal.acdb` onto `SLM1\VEN_QCOM&DEV_2524&SUBSYS_MTP*8250`).
+  4. `qcpdsr.inf` (Protection Domain Service Registry for ADSP `adspr.jsn` / `adspua.jsn`).
+- **On-Hardware Verification Commands (Administrator PowerShell on Tablet)**:
+  ```powershell
+  # 1. Confirm WCD9380 / ADCM / Miniport devnodes are OK (zero ProblemCode)
+  Get-PnpDevice | Where-Object { $_.InstanceId -match 'QCOM251B|QCOM251D|QCOM2510|QCOM2524|QCOM2525|QCOM252C|QCOM2537|PIPA8826' } |
+    Format-Table Status, Class, FriendlyName, InstanceId -AutoSize
+
+  # 2. Confirm active capture (Microphone / Microphone Array) and render endpoints
+  Get-PnpDevice -Class AudioEndpoint -Status OK | Format-Table FriendlyName, InstanceId -AutoSize
+
+  # 3. Verify pipaamp quad amps & Windows master volume sync
+  pipa-audio-sync.exe --status
+  ```
+  - Record a 5-second test clip in Windows **Sound Recorder** (or Settings -> System -> Sound -> Input -> **Test your microphone**) and verify non-zero input meter activity on `Microphone Array` (`WaveMicArray1`) / `Microphone` (`WaveMicIn`) without ADSP SSR resets in Event Viewer (`System` / `qcsubsys`).

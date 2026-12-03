@@ -54,12 +54,19 @@
 #define KTZ_SPB_TIMEOUT_MS      500
 #define KTZ_DEFAULT_GAMMA_CURVE 1u
 #define KTZ_DEFAULT_RAMP_MS     512u
+#define KTZ_DEFAULT_SYNC_WINBRT 1u
+#define KTZ_WINBRT_MIN_FLOOR    20u
 
 #define LOG(fmt, ...) DbgPrintEx(DPFLTR_IHVDRIVER_ID, DPFLTR_ERROR_LEVEL, "ktz8866: " fmt "\n", __VA_ARGS__)
 
 /* GUID_CONSOLE_DISPLAY_STATE {6fe69556-704a-47a0-8f24-c28d936fda47} */
 static const GUID KTZ_GUID_CONSOLE_DISPLAY_STATE = {
     0x6FE69556u, 0x704Au, 0x47A0u, { 0x8Fu, 0x24u, 0xC2u, 0x8Du, 0x93u, 0x6Fu, 0xDAu, 0x47u }
+};
+
+/* GUID_VIDEO_CURRENT_MONITOR_BRIGHTNESS {aded5e82-b909-4619-9949-f5d71dac0bcb} */
+static const GUID KTZ_GUID_VIDEO_CURRENT_MONITOR_BRIGHTNESS = {
+    0xADED5E82u, 0xB909u, 0x4619u, { 0x99u, 0x49u, 0xF5u, 0xD7u, 0x1Du, 0xACu, 0x0Bu, 0xCBu }
 };
 
 static const GUID KTZ_GUID_DEVINTERFACE_BACKLIGHT = GUID_DEVINTERFACE_PIPA_BACKLIGHT_INIT;
@@ -70,8 +77,10 @@ typedef struct _DEV_CTX {
     WDFIOTARGET spb;
     WDFWAITLOCK lock;
     PVOID volatile powerCbHandle;
+    PVOID volatile brightnessCbHandle;
     ULONG activeBrightness;
     ULONG currentBrightness;
+    ULONG currentDac;
     ULONG displayState;
     ULONG rampStepMs;
     UCHAR rampCode;
@@ -80,6 +89,8 @@ typedef struct _DEV_CTX {
     BOOLEAN hwReady;
     BOOLEAN userBlanked;
     BOOLEAN gammaCurve;
+    BOOLEAN syncWindowsBrightness;
+    BOOLEAN initialWinBrtSeen;
 } DEV_CTX, *PDEV_CTX;
 WDF_DECLARE_CONTEXT_TYPE_WITH_NAME(DEV_CTX, GetCtx)
 
@@ -360,6 +371,7 @@ static NTSTATUS KtzSetHardwareLocked(_In_ PDEV_CTX c, _In_ ULONG brightness, _In
             return st;
         }
         c->currentBrightness = brightness;
+        c->currentDac = dac;
         return STATUS_SUCCESS;
     }
 
@@ -378,6 +390,7 @@ static NTSTATUS KtzSetHardwareLocked(_In_ PDEV_CTX c, _In_ ULONG brightness, _In
         return st;
     }
     c->currentBrightness = 0;
+    c->currentDac = 0;
     return STATUS_SUCCESS;
 }
 
@@ -450,6 +463,8 @@ NTSTATUS KtzDeviceAdd(WDFDRIVER drv, PWDFDEVICE_INIT init)
     c->displayState = (ULONG)PowerMonitorOn;
     c->blSinks = KTZ_DEFAULT_SINKS;
     c->gammaCurve = (KTZ_DEFAULT_GAMMA_CURVE != 0u) ? TRUE : FALSE;
+    c->syncWindowsBrightness = (KTZ_DEFAULT_SYNC_WINBRT != 0u) ? TRUE : FALSE;
+    c->initialWinBrtSeen = FALSE;
     c->rampStepMs = KTZ_DEFAULT_RAMP_MS;
     c->rampCode = KtzRampMsToCode(KTZ_DEFAULT_RAMP_MS);
 
@@ -490,10 +505,15 @@ VOID KtzDeviceCleanup(WDFOBJECT obj)
     WDFDEVICE dev = (WDFDEVICE)obj;
     PDEV_CTX c = GetCtx(dev);
     PVOID cbHandle;
+    PVOID brtHandle;
 
     cbHandle = InterlockedExchangePointer(&c->powerCbHandle, NULL);
     if (cbHandle && KeGetCurrentIrql() == PASSIVE_LEVEL) {
         PoUnregisterPowerSettingCallback(cbHandle);
+    }
+    brtHandle = InterlockedExchangePointer(&c->brightnessCbHandle, NULL);
+    if (brtHandle && KeGetCurrentIrql() == PASSIVE_LEVEL) {
+        PoUnregisterPowerSettingCallback(brtHandle);
     }
 }
 
@@ -504,6 +524,7 @@ NTSTATUS KtzPrepare(WDFDEVICE dev, WDFCMRESLIST raw, WDFCMRESLIST xl)
     ULONG i;
     ULONG initBrt;
     BOOLEAN gammaCurve;
+    BOOLEAN syncWinBrt;
     ULONG rampStepMs;
     UCHAR rampCode;
     NTSTATUS st;
@@ -558,6 +579,7 @@ NTSTATUS KtzPrepare(WDFDEVICE dev, WDFCMRESLIST raw, WDFCMRESLIST xl)
 
     initBrt = KtzQueryBrightnessReg(dev);
     KtzLoadTunables(dev, &gammaCurve, &rampStepMs, &rampCode);
+    syncWinBrt = (KtzQueryDwordReg(dev, L"SyncWindowsBrightness", KTZ_DEFAULT_SYNC_WINBRT) != 0u) ? TRUE : FALSE;
 
     WdfWaitLockAcquire(c->lock, NULL);
     c->activeBrightness = initBrt;
@@ -565,6 +587,8 @@ NTSTATUS KtzPrepare(WDFDEVICE dev, WDFCMRESLIST raw, WDFCMRESLIST xl)
     c->displayState = (ULONG)PowerMonitorOn;
     c->userBlanked = FALSE;
     c->gammaCurve = gammaCurve;
+    c->syncWindowsBrightness = syncWinBrt;
+    c->initialWinBrtSeen = FALSE;
     c->rampStepMs = rampStepMs;
     c->rampCode = rampCode;
     c->hwReady = TRUE;
@@ -585,7 +609,25 @@ NTSTATUS KtzPrepare(WDFDEVICE dev, WDFCMRESLIST raw, WDFCMRESLIST xl)
                 PoUnregisterPowerSettingCallback(cbHandle);
             }
         } else {
-            LOG("PoRegisterPowerSettingCallback failed st=0x%08X", st);
+            LOG("PoRegisterPowerSettingCallback(DISPLAY_STATE) failed st=0x%08X", st);
+        }
+    }
+
+    if (!c->brightnessCbHandle) {
+        PVOID brtHandle = NULL;
+        st = PoRegisterPowerSettingCallback(
+            WdfDeviceWdmGetDeviceObject(dev),
+            &KTZ_GUID_VIDEO_CURRENT_MONITOR_BRIGHTNESS,
+            KtzPowerSettingCallback,
+            dev,
+            &brtHandle);
+        if (NT_SUCCESS(st)) {
+            PVOID prev = InterlockedCompareExchangePointer(&c->brightnessCbHandle, brtHandle, NULL);
+            if (prev != NULL && brtHandle != NULL) {
+                PoUnregisterPowerSettingCallback(brtHandle);
+            }
+        } else {
+            LOG("PoRegisterPowerSettingCallback(MONITOR_BRIGHTNESS) failed st=0x%08X", st);
         }
     }
 
@@ -603,6 +645,10 @@ NTSTATUS KtzRelease(WDFDEVICE dev, WDFCMRESLIST xl)
 
     /* Unregister without holding c->lock so an in-flight callback can finish cleanly. */
     cbHandle = InterlockedExchangePointer(&c->powerCbHandle, NULL);
+    if (cbHandle) {
+        PoUnregisterPowerSettingCallback(cbHandle);
+    }
+    cbHandle = InterlockedExchangePointer(&c->brightnessCbHandle, NULL);
     if (cbHandle) {
         PoUnregisterPowerSettingCallback(cbHandle);
     }
@@ -712,6 +758,54 @@ NTSTATUS KtzPowerSettingCallback(
 
     if (!dev || !SettingGuid || !Value || ValueLength < sizeof(ULONG)) {
         return STATUS_INVALID_PARAMETER;
+    }
+
+    if (RtlCompareMemory(SettingGuid, &KTZ_GUID_VIDEO_CURRENT_MONITOR_BRIGHTNESS, sizeof(GUID)) == sizeof(GUID)) {
+        ULONG pct;
+        ULONG want;
+        BOOLEAN doPersist = FALSE;
+
+        if (KeGetCurrentIrql() != PASSIVE_LEVEL) {
+            return STATUS_INVALID_DEVICE_STATE;
+        }
+        c = GetCtx(dev);
+        pct = *(const ULONG *)Value;
+        if (pct > 100u) {
+            pct = 100u;
+        }
+
+        WdfWaitLockAcquire(c->lock, NULL);
+        if (!c->initialWinBrtSeen) {
+            /* Skip the synchronous registration echo so boot-persisted Brightness stays intact. */
+            c->initialWinBrtSeen = TRUE;
+            WdfWaitLockRelease(c->lock);
+            return STATUS_SUCCESS;
+        }
+        if (!c->syncWindowsBrightness || !c->hwReady || !c->spb) {
+            WdfWaitLockRelease(c->lock);
+            return STATUS_SUCCESS;
+        }
+        if (pct == 0u) {
+            want = KTZ_WINBRT_MIN_FLOOR;
+        } else if (pct >= 100u) {
+            want = KTZ_MAX_BRT;
+        } else {
+            want = (ULONG)(((ULONGLONG)pct * (ULONGLONG)KTZ_MAX_BRT + 50u) / 100u);
+            if (want < KTZ_WINBRT_MIN_FLOOR) {
+                want = KTZ_WINBRT_MIN_FLOOR;
+            }
+        }
+        c->userBlanked = FALSE;
+        c->activeBrightness = want;
+        st = KtzApplyDisplayStateLocked(c);
+        doPersist = NT_SUCCESS(st) ? TRUE : FALSE;
+        WdfWaitLockRelease(c->lock);
+
+        if (doPersist) {
+            KtzSaveDword(dev, L"Brightness", want);
+        }
+        LOG("win brightness -> %lu%% raw=%lu st=0x%08X", pct, want, st);
+        return STATUS_SUCCESS;
     }
 
     if (RtlCompareMemory(SettingGuid, &KTZ_GUID_CONSOLE_DISPLAY_STATE, sizeof(GUID)) != sizeof(GUID)) {
@@ -860,6 +954,134 @@ VOID KtzEvtIoDeviceControl(
 
         if (!NT_SUCCESS(st)) {
             LOG("IOCTL reload brightness=%lu failed st=0x%08X", want, st);
+        }
+        break;
+    }
+
+    case IOCTL_KTZ8866_GET_CONFIG: {
+        PVOID outBuf = NULL;
+        size_t outLen = 0;
+        KTZ8866_CONFIG cfg;
+
+        WdfWaitLockAcquire(c->lock, NULL);
+        if (!c->hwReady || !c->spb) {
+            WdfWaitLockRelease(c->lock);
+            st = STATUS_DEVICE_NOT_READY;
+            break;
+        }
+        cfg.GammaCurve = c->gammaCurve ? 1u : 0u;
+        cfg.RampStepMs = c->rampStepMs;
+        cfg.RampCode = (ULONG)c->rampCode;
+        cfg.AppliedDac = c->currentDac;
+        WdfWaitLockRelease(c->lock);
+
+        if (outputBufferLength >= sizeof(KTZ8866_CONFIG)) {
+            st = WdfRequestRetrieveOutputBuffer(request, sizeof(KTZ8866_CONFIG), &outBuf, &outLen);
+            if (NT_SUCCESS(st) && outLen >= sizeof(cfg)) {
+                RtlCopyMemory(outBuf, &cfg, sizeof(cfg));
+                info = sizeof(cfg);
+            }
+        } else {
+            st = STATUS_BUFFER_TOO_SMALL;
+        }
+        break;
+    }
+
+    case IOCTL_KTZ8866_SET_CONFIG: {
+        PVOID inBuf = NULL;
+        size_t inLen = 0;
+        KTZ8866_SET_CONFIG_INPUT reqCfg;
+        KTZ8866_CONFIG outCfg;
+        BOOLEAN updateGamma = FALSE;
+        BOOLEAN updateRamp = FALSE;
+        BOOLEAN newGamma = FALSE;
+        ULONG newRampMs = 0;
+        UCHAR newRampCode = 0;
+        UCHAR cfg2Applied = 0;
+        BOOLEAN cfg2Written = FALSE;
+
+        st = WdfRequestRetrieveInputBuffer(request, sizeof(KTZ8866_SET_CONFIG_INPUT), &inBuf, &inLen);
+        if (!NT_SUCCESS(st) || inLen < sizeof(KTZ8866_SET_CONFIG_INPUT)) {
+            if (NT_SUCCESS(st)) {
+                st = STATUS_BUFFER_TOO_SMALL;
+            }
+            break;
+        }
+
+        RtlCopyMemory(&reqCfg, inBuf, sizeof(reqCfg));
+        if ((reqCfg.Flags & (KTZ8866_CFG_FLAG_GAMMA | KTZ8866_CFG_FLAG_RAMP_MS)) == 0u) {
+            st = STATUS_INVALID_PARAMETER;
+            break;
+        }
+
+        updateGamma = ((reqCfg.Flags & KTZ8866_CFG_FLAG_GAMMA) != 0u) ? TRUE : FALSE;
+        updateRamp = ((reqCfg.Flags & KTZ8866_CFG_FLAG_RAMP_MS) != 0u) ? TRUE : FALSE;
+        if (updateGamma) {
+            newGamma = (reqCfg.GammaCurve != 0u) ? TRUE : FALSE;
+        }
+        if (updateRamp) {
+            newRampMs = reqCfg.RampStepMs;
+            if (newRampMs > KTZ8866_MAX_RAMP_MS) {
+                newRampMs = KTZ8866_MAX_RAMP_MS;
+            }
+            newRampCode = KtzRampMsToCode(newRampMs);
+        }
+
+        st = STATUS_SUCCESS;
+        WdfWaitLockAcquire(c->lock, NULL);
+        if (!c->hwReady || !c->spb) {
+            st = STATUS_DEVICE_NOT_READY;
+        } else {
+            if (updateRamp) {
+                ULONG prevRampMs = c->rampStepMs;
+                UCHAR prevRampCode = c->rampCode;
+                c->rampStepMs = newRampMs;
+                c->rampCode = newRampCode;
+                st = KtzConfigureRampLocked(c, FALSE, 0u, &cfg2Applied);
+                if (NT_SUCCESS(st)) {
+                    cfg2Written = TRUE;
+                } else {
+                    c->rampStepMs = prevRampMs;
+                    c->rampCode = prevRampCode;
+                }
+            }
+            if (NT_SUCCESS(st) && updateGamma) {
+                BOOLEAN prevGamma = c->gammaCurve;
+                c->gammaCurve = newGamma;
+                st = KtzApplyDisplayStateLocked(c);
+                if (!NT_SUCCESS(st)) {
+                    c->gammaCurve = prevGamma;
+                }
+            }
+            outCfg.GammaCurve = c->gammaCurve ? 1u : 0u;
+            outCfg.RampStepMs = c->rampStepMs;
+            outCfg.RampCode = (ULONG)c->rampCode;
+            outCfg.AppliedDac = c->currentDac;
+        }
+        WdfWaitLockRelease(c->lock);
+
+        if (NT_SUCCESS(st)) {
+            if (updateGamma) {
+                KtzSaveDword(dev, L"GammaCurve", outCfg.GammaCurve);
+                KtzSaveDword(dev, L"KtzGammaCurve", outCfg.GammaCurve);
+            }
+            if (updateRamp) {
+                KtzSaveDword(dev, L"RampStepMs", outCfg.RampStepMs);
+                if (cfg2Written) {
+                    KtzSaveDword(dev, L"KtzBlCfg2", cfg2Applied);
+                }
+            }
+            if (outputBufferLength >= sizeof(KTZ8866_CONFIG)) {
+                PVOID outBuf = NULL;
+                size_t outLen = 0;
+                if (NT_SUCCESS(WdfRequestRetrieveOutputBuffer(request, sizeof(KTZ8866_CONFIG), &outBuf, &outLen)) &&
+                    outLen >= sizeof(outCfg)) {
+                    RtlCopyMemory(outBuf, &outCfg, sizeof(outCfg));
+                    info = sizeof(outCfg);
+                }
+            }
+        } else {
+            LOG("IOCTL set config flags=0x%08X failed st=0x%08X", reqCfg.Flags, st);
         }
         break;
     }

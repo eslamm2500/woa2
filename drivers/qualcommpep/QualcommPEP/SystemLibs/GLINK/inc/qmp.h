@@ -3,6 +3,7 @@
 #include <stdint.h>
 
 #define QMP_PACKET_SIZE 64u
+#define QMP_MAX_PACKET_SIZE 96u
 
 enum qmp_result {
     QMP_OK,
@@ -34,4 +35,5 @@ typedef struct qmp {
 /* the caller serializes access and retains the mapping through each call. */
 void qmp_init(qmp_t* qmp, const qmp_io_t* io, void* context, uint32_t window);
 enum qmp_result qmp_send(qmp_t* qmp, const char* message, uint32_t length);
+void qmp_reset(qmp_t* qmp);
 void qmp_close(qmp_t* qmp);

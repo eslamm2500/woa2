@@ -52,7 +52,24 @@ edits, but every HID was renamed QCOM25xx -> QCOM05xx, so no WOA-Project Kona BS
      0x8BA00000 (0x2500000, also inside PIL Reserved), whereas Kona qcsubsys_ext_adsp8250.inf
      defaults MemoryReservation to 0x1A00000 and qcpil8250.inf PGCM overlaps DXE Heap.
 
-Usage: make_pipa_k.py <Silicium-ACPI>/Platforms/Xiaomi/pipa/DSDT.aml <out>/DSDT.aml [--keep-uid] [--ufs-rails] [--ufs-nopep] [--ufs-dep-scm] [--pkg-fix] [--qpep-crs] [--pipa-qup] [--pipa-i2c15] [--pipa-bklt] [--pipa-spi4] [--pipa-bt] [--pipa-btpwr] [--pipa-bt-own] [--pipa-wpwr] [--pipa-pcie] [--pcie-nopep] [--pipa-gpu] [--pipa-battery] [--pipa-typec] [--pipa-audio]
+  (--pipa-touch-irq) Appends TLMM GPIO 39 GpioInt (Edge, ActiveHigh, Exclusive, PullDefault)
+     to \\_SB.SPI4._CRS for interrupt-driven Novatek NT36532 touch and adds \\_SB.GIO0 to
+     \\_SB.SPI4._DEP so qcgpio8250 starts before nt36532spi binds GPIO 39.
+
+  (--pipa-hall) Appends \\_SB.HALL (ACPI\\PIPA0C0D, _UID 0, _DEP { \\_SB.GIO0 }, _STA 0x0F)
+     with TLMM GPIO 110 GpioInt (Edge, ActiveBoth, ExclusiveAndWake, PullUp, 15ms debounce)
+     and GpioIo (InputOnly, PullUp, 15ms debounce) for the magnetic Hall cover sensor / Lid.
+
+  (--pipa-cdsp) Adds Alias (\\_SB.PSUB, _SUB) to \\_SB.PILC (ACPI\\QCOM251B) so PIL/CDSP/ADSP
+     subsystem extension INFs matching SUBSYS_MTP08250 bind cleanly.
+
+  (--pipa-nfc) Opt-in: appends \\_SB.NFC0 (ACPI\\NXP10001, _CID PIPA0NFC, _UID 0, _DEP { \\_SB.I2C1 },
+     I2C 0x28 @400kHz on \\_SB.I2C1, requires --pipa-audio). Does not claim GPIO 110 (owned by HALL).
+
+  (--pipa-camera) Opt-in: verifies Spectra 380 camera nodes (CAMP/MPCS/VFE0/CAMS/CAMF/CAMI)
+     _DEP/_SUB integrity and ensures explicit _STA=0x0F on \\_SB.MPCS (QCOM25A4) and \\_SB.VFE0 (QCOM2528).
+
+Usage: make_pipa_k.py <Silicium-ACPI>/Platforms/Xiaomi/pipa/DSDT.aml <out>/DSDT.aml [--keep-uid] [--ufs-rails] [--ufs-nopep] [--ufs-dep-scm] [--pkg-fix] [--qpep-crs] [--pipa-qup] [--pipa-i2c15] [--pipa-bklt] [--pipa-spi4] [--pipa-touch-irq] [--pipa-hall] [--pipa-cdsp] [--pipa-nfc] [--pipa-camera] [--pipa-bt] [--pipa-btpwr] [--pipa-bt-own] [--pipa-wpwr] [--pipa-pcie] [--pcie-nopep] [--pipa-gpu] [--pipa-battery] [--pipa-typec] [--pipa-audio]
 """
 import sys, re, struct
 
@@ -126,24 +143,24 @@ def aml_i2c_serial_bus_v2(addr, speed_hz, ctrl_path):
     return b'\x8e' + struct.pack('<H', len(payload)) + payload
 
 
-def _aml_gpio_gio0(conn_type, int_io_flags, pin_cfg, pin):
+def _aml_gpio_gio0(conn_type, int_io_flags, pin_cfg, pin, debounce=0):
     """Encode an ACPI GPIO Connection Descriptor targeting \\_SB.GIO0."""
     src = b'\\_SB.GIO0\x00'
-    payload = (struct.pack('<BBHHBHH', 0x01, conn_type, 0x0001, int_io_flags, pin_cfg, 0, 0) +
+    payload = (struct.pack('<BBHHBHH', 0x01, conn_type, 0x0001, int_io_flags, pin_cfg, 0, debounce) +
                struct.pack('<HBHHHH', 0x0017, 0, 0x0019, 0x0023, 0, pin) +
                src)
     assert len(payload) == 32, f'GPIO payload len={len(payload)}'
     return b'\x8c' + struct.pack('<H', len(payload)) + payload
 
 
-def aml_gpio_int_gio0(pin):
-    """Encode GpioInt(Edge, ActiveLow, Exclusive, PullUp, 0, "\\_SB.GIO0", 0, ResourceConsumer) { pin }."""
-    return _aml_gpio_gio0(0x00, 0x0003, 0x01, pin)
+def aml_gpio_int_gio0(pin, int_io_flags=0x0003, pin_cfg=0x01, debounce=0):
+    """Encode GpioInt targeting \\_SB.GIO0 (default: Edge, ActiveLow, Exclusive, PullUp, debounce=0)."""
+    return _aml_gpio_gio0(0x00, int_io_flags, pin_cfg, pin, debounce)
 
 
-def aml_gpio_io_gio0(pin):
-    """Encode GpioIo(Exclusive, PullDefault, 0, 0, IoRestrictionOutputOnly, "\\_SB.GIO0", 0, ResourceConsumer) { pin }."""
-    return _aml_gpio_gio0(0x01, 0x0002, 0x00, pin)
+def aml_gpio_io_gio0(pin, int_io_flags=0x0002, pin_cfg=0x00, debounce=0):
+    """Encode GpioIo targeting \\_SB.GIO0 (default: Exclusive, PullDefault, OutputOnly, debounce=0)."""
+    return _aml_gpio_gio0(0x01, int_io_flags, pin_cfg, pin, debounce)
 
 
 def aml_dsd_props(pairs):
@@ -976,6 +993,122 @@ def main():
             )
             append_sb_device(d, aml_wrap(b'\x5b\x82', body))
         print('pipa audio: cleared AUDD->SPI4 _CRS; added I2C1 (0x984000, irq 0x27A, s1, gpio4/5), I2C3 (0x98C000, irq 0x27C, s3, gpio119/120), AMP0..AMP3 (PIPA8826)')
+    if '--pipa-touch-irq' in sys.argv:
+        # Append TLMM GPIO 39 GpioInt (Edge, ActiveHigh, Exclusive, PullDefault) to \_SB.SPI4._CRS
+        # and add \_SB.GIO0 to \_SB.SPI4._DEP so qcgpio8250 starts before nt36532spi binds GPIO 39.
+        b = bytes(d)
+        spi4_op, spi4_plen_off, _, spi4_end = find_device_op(b, b'SPI4')
+        dep_off = b.find(b'_DEP\x12', spi4_op, spi4_end)
+        assert dep_off > 0, 'SPI4 _DEP not found'
+        dep_seg = b[dep_off:dep_off + 40]
+        if b'_SB_GIO0' not in dep_seg:
+            first_pep = dep_seg.find(b'_SB_PEP0')
+            second_pep = dep_seg.find(b'_SB_PEP0', first_pep + 8) if first_pep >= 0 else -1
+            if second_pep > 0:
+                d[dep_off + second_pep:dep_off + second_pep + 8] = b'_SB_GIO0'
+            else:
+                qgp = dep_seg.find(b'_SB_QGP0')
+                assert qgp > 0, f'SPI4 _DEP slot for GIO0 not found: {dep_seg.hex()}'
+                d[dep_off + qgp:dep_off + qgp + 8] = b'_SB_GIO0'
+
+        b = bytes(d)
+        spi4_op, spi4_plen_off, _, spi4_end = find_device_op(b, b'SPI4')
+        crs_sig = b'_CRS\x00\x08RBUF\x11'
+        crs_sig_off = b.index(crs_sig, spi4_op, spi4_end)
+        crs_op_off = b.rindex(b'\x14', spi4_op, crs_sig_off)
+        crs_plen, crs_nb = aml_dec_pkglen(b, crs_op_off + 1)
+        assert crs_op_off + 1 + crs_nb == crs_sig_off, 'SPI4 _CRS MethodOp layout'
+        buf_op_off = crs_sig_off + len(crs_sig) - 1
+        assert b[buf_op_off] == 0x11, 'SPI4 RBUF BufferOp'
+        buf_plen, buf_nb = aml_dec_pkglen(b, buf_op_off + 1)
+        old_buf = b[buf_op_off:buf_op_off + 1 + buf_plen]
+        assert old_buf.endswith(b'\x79\x00'), 'SPI4 RBUF EndTag'
+        # Decode RBUF size integer (1 byte for ByteConst/Zero/One, 2 bytes for 0x0A xx, 3 for 0x0B xxxx)
+        size_off = buf_op_off + 1 + buf_nb
+        sz_op = b[size_off]
+        if sz_op in (0x00, 0x01):
+            items_off = size_off + 1
+        elif sz_op == 0x0A:
+            items_off = size_off + 2
+        elif sz_op == 0x0B:
+            items_off = size_off + 3
+        else:
+            raise AssertionError(f'unexpected SPI4 RBUF size opcode {sz_op:#x}')
+        old_items = b[items_off:buf_op_off + 1 + buf_plen - 2]  # strip EndTag 79 00
+        touch_irq_gpio = aml_gpio_int_gio0(39, int_io_flags=0x0001, pin_cfg=0x00, debounce=0)
+        assert touch_irq_gpio not in old_items, 'SPI4 GPIO 39 GpioInt already present'
+        new_rbuf = aml_resource_template(old_items + touch_irq_gpio)
+        new_crs = aml_wrap(b'\x14', b'_CRS\x00\x08RBUF' + new_rbuf + b'\xa4RBUF')
+        aml_splice_in_sb(d, [spi4_plen_off], crs_op_off, 1 + crs_plen, new_crs)
+        print('pipa touch-irq: appended GPIO 39 GpioInt (Edge/ActiveHigh/PullDefault) to \\_SB.SPI4._CRS; added \\_SB.GIO0 to _DEP')
+    if '--pipa-hall' in sys.argv:
+        # Append \_SB.HALL (ACPI\PIPA0C0D: magnetic Hall cover sensor / Lid on TLMM GPIO 110).
+        # GpioInt: Edge, ActiveBoth, ExclusiveAndWake, PullUp, 15ms (1500 * 10us) debounce.
+        # GpioIo:  Exclusive, PullUp, InputOnly, 15ms (1500 * 10us) debounce.
+        assert b'PIPA0C0D' not in bytes(d) and b'HALL\x08_HID' not in bytes(d), 'PIPA0C0D / HALL already present'
+        hall_crs = aml_resource_template(
+            aml_gpio_int_gio0(110, int_io_flags=0x0015, pin_cfg=0x01, debounce=1500) +
+            aml_gpio_io_gio0(110, int_io_flags=0x0001, pin_cfg=0x01, debounce=1500)
+        )
+        hall_body = (
+            b'HALL'
+            b'\x08_HID\rPIPA0C0D\x00'
+            b'\x08_UID\x00'
+            b'\x08_DEP' + aml_wrap(b'\x12', b'\x01\\._SB_GIO0') +
+            b'\x14\x09_STA\x00\xa4\x0a\x0f'
+            b'\x08_CRS' + hall_crs
+        )
+        append_sb_device(d, aml_wrap(b'\x5b\x82', hall_body))
+        print('pipa hall: added \\_SB.HALL (PIPA0C0D, GPIO 110 GpioInt ActiveBoth/Wake + GpioIo InputOnly, 15ms debounce)')
+    if '--pipa-cdsp' in sys.argv:
+        # Add Alias (\_SB.PSUB, _SUB) to \_SB.PILC (ACPI\QCOM251B) so PIL/CDSP/ADSP extension INFs
+        # matching ACPI\VEN_QCOM&DEV_251B&SUBSYS_MTP08250 bind cleanly.
+        b = bytes(d)
+        pilc_op, pilc_plen_off, _, pilc_end = find_device_op(b, b'PILC')
+        sub_alias = b'\x06\\._SB_PSUB_SUB'
+        if sub_alias not in b[pilc_op:pilc_end]:
+            aml_splice_in_sb(d, [pilc_plen_off], pilc_end, 0, sub_alias)
+            print('pipa cdsp: added Alias (\\_SB.PSUB, _SUB) to \\_SB.PILC (QCOM251B)')
+    if '--pipa-nfc' in sys.argv:
+        # Opt-in NFC node \_SB.NFC0 (nq@28 on \_SB.I2C1 @ 400 kHz). Requires --pipa-audio (which exposes I2C1).
+        # Deliberately omits GPIO 110 (nq-firm on generic SM8250) because pipa wires GPIO 110 to HALL.
+        b = bytes(d)
+        assert b'I2C1\x08_HID' in b, '--pipa-nfc requires --pipa-audio (\\_SB.I2C1 not present)'
+        assert b'NFC0\x08_HID' not in b and b'NXP10001' not in b, 'NFC0 / NXP10001 already present'
+        nfc_crs = aml_resource_template(aml_i2c_serial_bus_v2(0x0028, 400000, b'\\_SB.I2C1'))
+        nfc_body = (
+            b'NFC0'
+            b'\x08_HID\rNXP10001\x00'
+            b'\x08_CID\rPIPA0NFC\x00'
+            b'\x08_UID\x00'
+            b'\x08_DEP' + aml_wrap(b'\x12', b'\x01\\._SB_I2C1') +
+            b'\x14\x09_STA\x00\xa4\x0a\x0f'
+            b'\x08_CRS' + nfc_crs
+        )
+        append_sb_device(d, aml_wrap(b'\x5b\x82', nfc_body))
+        print('pipa nfc: added \\_SB.NFC0 (NXP10001 / PIPA0NFC @I2C1:0x28, 400kHz, GPIO 110 untouched)')
+    if '--pipa-camera' in sys.argv:
+        # Opt-in safe Spectra 380 camera _STA/_DEP helper: verify CAMP/MPCS/VFE0/CAMS/CAMF/CAMI
+        # and ensure explicit _STA=0x0F on MPCS (QCOM25A4) and VFE0 (QCOM2528).
+        sta_aml = b'\x14\x09_STA\x00\xa4\x0a\x0f'
+        added_sta = []
+        for dev_name, expected_hid in (
+            (b'CAMP', b'QCOM2535'),
+            (b'MPCS', b'QCOM25A4'),
+            (b'VFE0', b'QCOM2528'),
+            (b'CAMS', b'QCOM2529'),
+            (b'CAMF', b'QCOM2506'),
+            (b'CAMI', b'QCOM25A5'),
+        ):
+            b = bytes(d)
+            op, plen_off, _, end = find_device_op(b, dev_name, suffix=b'\x08_DEP')
+            dev_slice = b[op:end]
+            assert expected_hid in dev_slice, f'camera {dev_name.decode()} expected {expected_hid.decode()}'
+            assert b'\x06\\._SB_PSUB_SUB' in dev_slice, f'camera {dev_name.decode()} missing _SUB'
+            if dev_name in (b'MPCS', b'VFE0') and b'_STA' not in dev_slice:
+                aml_splice_in_sb(d, [plen_off], end, 0, sta_aml)
+                added_sta.append(dev_name.decode())
+        print(f'pipa camera: verified CAMP/MPCS/VFE0/CAMS/CAMF/CAMI (_DEP/_SUB ok); added _STA=0x0F to {added_sta}')
     d[9] = 0
     d[9] = (-sum(d)) & 0xFF
     assert sum(d) & 0xFF == 0 and len(d) == int.from_bytes(d[4:8], 'little')

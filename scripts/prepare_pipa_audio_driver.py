@@ -37,6 +37,41 @@ import pil_squash  # noqa: E402
 
 DEFAULT_WOA_ROOT = "/run/media/eslam/linux/woa"
 ADSP_SEG_RE = re.compile(r"^adsp\.b\d+$", re.IGNORECASE)
+MEM_RES_RE = re.compile(
+    r"(HKR,\s*SubsystemLoad\\ADSP,\s*MemoryReservation,\s*%REG_DWORD%,\s*)(0x[0-9a-fA-F]+|\d+)",
+    re.IGNORECASE,
+)
+
+AW_ACF_MAGIC_ID = 0x0A15F908
+AW_ACF_DATA_TYPE_REG = 4
+AW_ACF_PROFILE_MUSIC = 0
+AW_ACF_MAX_DDE_NUM = 256
+AW_ACF_MAX_REGS = 128
+AW_ACF_HDR_SIZE = 80
+AW_ACF_DDE_SIZE = 64
+AW_BIN_HDR_SIZE = 64
+
+KONA_AUDIO_REQUIRED_INFS = (
+    ("ADSP RPC", os.path.join("Drivers", "Audio", "RPC", "ADSPRPC", "qcadsprpc8250.inf")),
+    ("ADSP RPC Daemon", os.path.join("Drivers", "Audio", "RPC", "ADSPRPCD", "qcadsprpcd8250.inf")),
+    ("Slimbus", os.path.join("Drivers", "Audio", "Slimbus", "qcslimbus8250.inf")),
+    ("ADCM", os.path.join("Drivers", "Audio", "ADCM", "qcadcm8250.inf")),
+    ("Audio Device (WCD9380/MBHC)", os.path.join("Drivers", "Audio", "Device", "qcauddev8250.inf")),
+    ("Audio Device Ext", os.path.join("Extensions", "Audio", "Device", "qcauddev_ext8250.inf")),
+    ("Audio Miniport Base (DMIC/Mic/Spkr)", os.path.join("Drivers", "Audio", "AudMiniport", "qcaudminiport_Base8250.inf")),
+    ("Audio Miniport MTP Ext", os.path.join("Extensions", "Audio", "AudMiniport", "MTP", "qcaudminiportMTP_Extension8250.inf")),
+    ("PDR Service Registry", os.path.join("Drivers", "Subsystems", "ProtectionDomainServiceRegistry", "qcpdsr.inf")),
+    ("ACDB Calibration (MTP)", os.path.join("Extensions", "Audio", "ACDB", "MTP", "qcacsp_mtp8250.inf")),
+)
+
+KONA_ACDB_REQUIRED_FILES = (
+    "Codec_cal.acdb",
+    "General_cal.acdb",
+    "Global_cal.acdb",
+    "Handset_cal.acdb",
+    "Headset_cal.acdb",
+    "Speaker_cal.acdb",
+)
 
 RESIGN_ADSP_EXT_WIN_PS1 = """# Regenerate and test-sign qcsubsys_ext_adsp8250.cat after replacing
 # qcadsp8250.mbn with Xiaomi-signed ADSP firmware.
@@ -656,25 +691,208 @@ def ensure_adsp_firmware(
     return adsp_fw_dir
 
 
+def compute_elf_load_span(mbn_path: str) -> Tuple[int, int, int]:
+    """Return (min_pa, max_pa, aligned_span_bytes) for PT_LOAD segments of an ELF .mbn."""
+    with open(mbn_path, "rb") as f:
+        data = f.read()
+    is_64, _, phoff, phentsize, phnum = pil_squash.parse_ehdr(data)
+    min_pa: Optional[int] = None
+    max_pa: Optional[int] = None
+    for i in range(phnum):
+        p_type, p_flags, _, _, p_paddr, _, p_memsz = pil_squash.parse_phdr(
+            data, phoff + i * phentsize, is_64
+        )
+        seg_type = (p_flags >> 24) & 7
+        if p_type == 1 and p_memsz > 0 and seg_type != pil_squash.QCOM_SEG_HASH:
+            if min_pa is None or p_paddr < min_pa:
+                min_pa = p_paddr
+            end_pa = p_paddr + p_memsz
+            if max_pa is None or end_pa > max_pa:
+                max_pa = end_pa
+    if min_pa is None or max_pa is None or max_pa <= min_pa:
+        raise ValueError(f"No valid PT_LOAD segments found in {mbn_path}")
+    raw_span = max_pa - min_pa
+    align = 0x100000
+    aligned_span = ((raw_span + align - 1) // align) * align
+    return min_pa, max_pa, aligned_span
+
+
+def _decode_inf_text(raw: bytes) -> Tuple[str, str]:
+    if raw.startswith(b"\xff\xfe"):
+        return raw[2:].decode("utf-16-le"), "utf-16-le-bom"
+    if raw.startswith(b"\xfe\xff"):
+        return raw[2:].decode("utf-16-be"), "utf-16-be-bom"
+    if raw.startswith(b"\xef\xbb\xbf"):
+        return raw[3:].decode("utf-8"), "utf-8-bom"
+    return raw.decode("utf-8"), "utf-8"
+
+
+def _encode_inf_text(text: str, enc: str) -> bytes:
+    if enc == "utf-16-le-bom":
+        return b"\xff\xfe" + text.encode("utf-16-le")
+    if enc == "utf-16-be-bom":
+        return b"\xfe\xff" + text.encode("utf-16-be")
+    if enc == "utf-8-bom":
+        return b"\xef\xbb\xbf" + text.encode("utf-8")
+    return text.encode("utf-8")
+
+
+def patch_adsp_inf_memory_reservation(inf_path: str, required_bytes: int) -> Tuple[int, int]:
+    """Ensure SubsystemLoad\\ADSP MemoryReservation in qcsubsys_ext_adsp8250.inf >= required_bytes."""
+    with open(inf_path, "rb") as f:
+        raw = f.read()
+    text, enc = _decode_inf_text(raw)
+
+    patched_count = 0
+    max_seen = 0
+
+    def _repl(match: re.Match) -> str:
+        nonlocal patched_count, max_seen
+        prefix = match.group(1)
+        cur_val = int(match.group(2), 0)
+        if cur_val < required_bytes:
+            patched_count += 1
+            max_seen = max(max_seen, required_bytes)
+            return f"{prefix}0x{required_bytes:x}"
+        max_seen = max(max_seen, cur_val)
+        return match.group(0)
+
+    new_text = MEM_RES_RE.sub(_repl, text)
+    if max_seen == 0:
+        raise RuntimeError(f"MemoryReservation directive not found in {inf_path}")
+    if patched_count > 0:
+        with open(inf_path, "wb") as f:
+            f.write(_encode_inf_text(new_text, enc))
+    return patched_count, max_seen
+
+
+def _awinic_crc8(data: bytes) -> int:
+    crc = 0
+    for b in data:
+        crc ^= b
+        for _ in range(8):
+            crc = ((crc >> 1) ^ 0x8C) if (crc & 1) else (crc >> 1)
+    return crc
+
+
+def validate_aw882xx_acf(acf_path: str) -> Dict[int, Dict[str, object]]:
+    """Validate aw882xx_acf.bin magic, DDE bounds, CRC-8, byte-sum, and quad channels 0..3."""
+    with open(acf_path, "rb") as f:
+        data = f.read()
+    if len(data) < AW_ACF_HDR_SIZE:
+        raise ValueError(f"ACF file too small ({len(data)} bytes): {acf_path}")
+
+    magic, _proj, _cust, _ver, _auth, _ddt_sz, dde_num, hdr_sz, _hdr_ver = struct.unpack_from(
+        "<I24s16s4sIIIII", data, 0
+    )
+    if magic != AW_ACF_MAGIC_ID:
+        raise ValueError(f"ACF bad magic 0x{magic:08X} (expected 0x{AW_ACF_MAGIC_ID:08X})")
+    if hdr_sz < AW_ACF_HDR_SIZE or hdr_sz >= len(data):
+        raise ValueError(f"ACF bad header size {hdr_sz}")
+    if dde_num == 0 or dde_num > AW_ACF_MAX_DDE_NUM:
+        raise ValueError(f"ACF bad DDE count {dde_num}")
+    if hdr_sz + dde_num * AW_ACF_DDE_SIZE > len(data):
+        raise ValueError("ACF DDE table overflows file")
+
+    channels: Dict[int, Dict[str, object]] = {}
+    for i in range(dde_num):
+        off = hdr_sz + i * AW_ACF_DDE_SIZE
+        _t, _devname, dev_idx, _dev_bus, dev_addr, profile, dtype, dsize, doff, dcrc = (
+            struct.unpack_from("<I16sHHHHIIII", data, off)
+        )
+        if dtype != AW_ACF_DATA_TYPE_REG or profile != AW_ACF_PROFILE_MUSIC:
+            continue
+        if doff >= len(data) or dsize < AW_BIN_HDR_SIZE or doff + dsize > len(data):
+            raise ValueError(f"ACF DDE[{i}] ch={dev_idx} out of bounds")
+        chunk = data[doff : doff + dsize]
+        calc_crc = _awinic_crc8(chunk)
+        if calc_crc != (dcrc & 0xFF):
+            raise ValueError(
+                f"ACF DDE[{i}] ch={dev_idx} CRC-8 mismatch (calc=0x{calc_crc:02X}, expect=0x{dcrc & 0xFF:02X})"
+            )
+        chk, _hver, _bdt, _bdv, _bdl, _uiv, chip_raw, reg_bl, data_bl, _rsvd, reg_num = (
+            struct.unpack_from("<IIIIII8sII20sI", chunk, 0)
+        )
+        calc_sum = sum(chunk[4:]) & 0xFFFFFFFF
+        if calc_sum != chk:
+            raise ValueError(
+                f"ACF DDE[{i}] ch={dev_idx} byte-sum mismatch (calc=0x{calc_sum:08X}, expect=0x{chk:08X})"
+            )
+        chip_type = chip_raw.split(b"\x00", 1)[0].decode("ascii", "replace")
+        if not chip_type.startswith("AW882") or reg_bl != 2 or data_bl != 2:
+            raise ValueError(f"ACF DDE[{i}] unsupported chip/width ({chip_type}, {reg_bl}/{data_bl})")
+        if reg_num == 0 or reg_num > AW_ACF_MAX_REGS or AW_BIN_HDR_SIZE + reg_num * 4 > dsize:
+            raise ValueError(f"ACF DDE[{i}] invalid reg_num={reg_num}")
+
+        reg_map = dict(
+            struct.unpack_from("<HH", chunk, AW_BIN_HDR_SIZE + j * 4) for j in range(reg_num)
+        )
+        channels[dev_idx] = {
+            "chip": chip_type,
+            "dev_addr": f"0x{dev_addr:04X}",
+            "reg_count": reg_num,
+            "crc8": f"0x{calc_crc:02X}",
+            "sysctrl": f"0x{reg_map.get(0x04, 0):04X}",
+            "sysctrl2": f"0x{reg_map.get(0x05, 0):04X}",
+            "i2sctrl1": f"0x{reg_map.get(0x06, 0):04X}",
+            "i2sctrl2": f"0x{reg_map.get(0x07, 0):04X}",
+        }
+
+    missing_ch = [ch for ch in range(4) if ch not in channels]
+    if missing_ch:
+        raise ValueError(f"ACF missing REG/MUSIC profile for speaker channel(s): {missing_ch}")
+    return channels
+
+
+def audit_kona_audio_readiness(kona_root: str, adsp_fw_dir: str) -> Dict[str, object]:
+    """Audit Kona BSP WCD9380 / VA_MACRO DMIC / ACDB / PDR readiness."""
+    present_infs: List[str] = []
+    missing_infs: List[str] = []
+    for label, rel in KONA_AUDIO_REQUIRED_INFS:
+        full = os.path.join(kona_root, rel)
+        if os.path.isfile(full):
+            present_infs.append(f"{label}: {rel}")
+        else:
+            missing_infs.append(f"{label}: {rel}")
+
+    acdb_dir = os.path.join(kona_root, "Extensions", "Audio", "ACDB", "MTP")
+    missing_acdb = [
+        name for name in KONA_ACDB_REQUIRED_FILES if not os.path.isfile(os.path.join(acdb_dir, name))
+    ]
+    pdr_jsns = sorted(
+        name for name in os.listdir(adsp_fw_dir) if name.lower().endswith(".jsn")
+    )
+
+    return {
+        "kona_infs_present": len(present_infs),
+        "kona_infs_total": len(KONA_AUDIO_REQUIRED_INFS),
+        "kona_infs_missing": missing_infs,
+        "acdb_mtp_missing": missing_acdb,
+        "adsp_pdr_jsns": pdr_jsns,
+    }
+
+
 def backup_kona_audio_orig(audio_src: str, orig_backup_dir: str) -> str:
-    """Back up Kona Audio firmware/catalog/ADSP payloads without touching GPU backups."""
+    """Back up Kona Audio firmware/INF/catalog/ADSP payloads without touching GPU backups."""
     os.makedirs(orig_backup_dir, exist_ok=True)
     src_mbn = os.path.join(audio_src, "qcadsp8250.mbn")
+    src_inf = os.path.join(audio_src, "qcsubsys_ext_adsp8250.inf")
     src_cat = os.path.join(audio_src, "qcsubsys_ext_adsp8250.cat")
     src_adsp_dir = os.path.join(audio_src, "ADSP")
 
-    for req in (src_mbn, src_cat):
+    for req in (src_mbn, src_inf, src_cat):
         if not os.path.isfile(req):
             raise FileNotFoundError(f"Missing original Kona Audio file: {req}")
     if not os.path.isdir(src_adsp_dir):
         raise FileNotFoundError(f"Missing original Kona Audio ADSP directory: {src_adsp_dir}")
 
     dst_mbn = os.path.join(orig_backup_dir, "qcadsp8250.mbn")
+    dst_inf = os.path.join(orig_backup_dir, "qcsubsys_ext_adsp8250.inf")
     dst_cat = os.path.join(orig_backup_dir, "qcsubsys_ext_adsp8250.cat")
     dst_adsp_dir = os.path.join(orig_backup_dir, "ADSP")
 
     copied_items = 0
-    for src_f, dst_f in ((src_mbn, dst_mbn), (src_cat, dst_cat)):
+    for src_f, dst_f in ((src_mbn, dst_mbn), (src_inf, dst_inf), (src_cat, dst_cat)):
         if not os.path.exists(dst_f):
             shutil.copy2(src_f, dst_f)
             copied_items += 1
@@ -693,7 +911,7 @@ def stage_audio_pipa(
     kona_root: str,
     out_dir: str,
     acf_src: str,
-) -> Tuple[str, str, str]:
+) -> Tuple[str, str, str, Dict[str, object]]:
     audio_src = os.path.join(kona_root, "Extensions", "Subsystems", "Audio")
     if not os.path.isdir(audio_src):
         raise FileNotFoundError(f"Missing Kona Audio Extension directory: {audio_src}")
@@ -706,6 +924,11 @@ def stage_audio_pipa(
 
     if not os.path.isfile(acf_src) or os.path.getsize(acf_src) == 0:
         raise FileNotFoundError(f"Missing or empty aw882xx_acf.bin: {acf_src}")
+    acf_channels = validate_aw882xx_acf(acf_src)
+    print(
+        f"Validated quad AW88261 ACF ({acf_src}): 4 channels OK "
+        f"(ch0..3 regs={[acf_channels[c]['reg_count'] for c in range(4)]})"
+    )
 
     orig_backup_dir = os.path.join(out_dir, "kona_orig_mbn")
     orig_adsp_sha = backup_kona_audio_orig(audio_src, orig_backup_dir)
@@ -721,9 +944,18 @@ def stage_audio_pipa(
 
     if pipa_adsp_sha == orig_adsp_sha:
         raise RuntimeError("qcadsp8250.mbn still matches original Kona hash after squash")
+    min_pa, max_pa, aligned_span = compute_elf_load_span(out_mbn)
     print(
         f"Verified squashed qcadsp8250.mbn SHA-256 differs from Kona "
-        f"(pipa={pipa_adsp_sha} != kona={orig_adsp_sha})"
+        f"(pipa={pipa_adsp_sha} != kona={orig_adsp_sha}; "
+        f"PT_LOAD=[0x{min_pa:08X}..0x{max_pa:08X}], span=0x{aligned_span:X})"
+    )
+
+    inf_dst = os.path.join(audio_dst, "qcsubsys_ext_adsp8250.inf")
+    patched_cnt, mem_res = patch_adsp_inf_memory_reservation(inf_dst, aligned_span)
+    print(
+        f"Verified qcsubsys_ext_adsp8250.inf MemoryReservation=0x{mem_res:X} "
+        f"(patched {patched_cnt} directive(s) to fit Xiaomi pipa ADSP span 0x{aligned_span:X})"
     )
 
     # Update any adsp*.jsn already present in Kona's ADSP/ payload directory
@@ -757,7 +989,25 @@ def stage_audio_pipa(
     shutil.copy2(acf_src, acf_dst)
     print(f"Copied {acf_src} -> {acf_dst} ({os.path.getsize(acf_dst)} bytes)")
 
-    return audio_dst, orig_adsp_sha, pipa_adsp_sha
+    readiness = audit_kona_audio_readiness(kona_root, adsp_fw_dir)
+    manifest: Dict[str, object] = {
+        "qcadsp8250_mbn_sha256": pipa_adsp_sha,
+        "kona_orig_qcadsp8250_sha256": orig_adsp_sha,
+        "adsp_elf_min_pa": f"0x{min_pa:08X}",
+        "adsp_elf_max_pa": f"0x{max_pa:08X}",
+        "adsp_elf_aligned_span": f"0x{aligned_span:X}",
+        "inf_memory_reservation": f"0x{mem_res:X}",
+        "aw882xx_acf_sha256": sha256_file(acf_dst),
+        "aw882xx_acf_channels": {str(k): v for k, v in sorted(acf_channels.items())},
+        "kona_audio_readiness": readiness,
+    }
+    manifest_path = os.path.join(audio_dst, "audio_staging_manifest.json")
+    with open(manifest_path, "w", encoding="utf-8") as mf:
+        json.dump(manifest, mf, indent=2, sort_keys=True)
+        mf.write("\n")
+    print(f"Wrote staging readiness manifest: {manifest_path}")
+
+    return audio_dst, orig_adsp_sha, pipa_adsp_sha, manifest
 
 
 def verify_staged_outputs(
@@ -772,6 +1022,7 @@ def verify_staged_outputs(
         "qcadsp8250.mbn",
         "resign_adsp_ext_win.ps1",
         "aw882xx_acf.bin",
+        "audio_staging_manifest.json",
     )
     for name in required_files:
         p = os.path.join(audio_dst, name)
@@ -786,12 +1037,23 @@ def verify_staged_outputs(
     pil_squash.validate_elf(out_mbn)
     if sha256_file(out_mbn) == orig_adsp_sha:
         raise RuntimeError("Staged qcadsp8250.mbn matches Kona original hash")
+    _, _, aligned_span = compute_elf_load_span(out_mbn)
+
+    inf_dst = os.path.join(audio_dst, "qcsubsys_ext_adsp8250.inf")
+    with open(inf_dst, "rb") as f:
+        inf_text, _ = _decode_inf_text(f.read())
+    mem_vals = [int(m.group(2), 0) for m in MEM_RES_RE.finditer(inf_text)]
+    if not mem_vals or min(mem_vals) < aligned_span:
+        raise RuntimeError(
+            f"Staged qcsubsys_ext_adsp8250.inf MemoryReservation ({mem_vals}) < ADSP span 0x{aligned_span:X}"
+        )
 
     acf_dst = os.path.join(audio_dst, "aw882xx_acf.bin")
     if sha256_file(acf_dst) != sha256_file(acf_src):
         raise RuntimeError(f"SHA-256 mismatch on staged {acf_dst}")
+    validate_aw882xx_acf(acf_dst)
 
-    for backup_rel in ("qcadsp8250.mbn", "qcsubsys_ext_adsp8250.cat"):
+    for backup_rel in ("qcadsp8250.mbn", "qcsubsys_ext_adsp8250.inf", "qcsubsys_ext_adsp8250.cat"):
         bp = os.path.join(orig_backup_dir, backup_rel)
         if not os.path.isfile(bp) or os.path.getsize(bp) == 0:
             raise RuntimeError(f"Kona backup file missing or empty: {bp}")
@@ -857,7 +1119,7 @@ def main() -> int:
         if args.acf_bin
         else os.path.join(fw_dir, "misc", "aw882xx_acf.bin")
     )
-    audio_dst, orig_adsp_sha, pipa_adsp_sha = stage_audio_pipa(
+    audio_dst, orig_adsp_sha, pipa_adsp_sha, manifest = stage_audio_pipa(
         adsp_fw_dir=adsp_fw_dir,
         kona_root=kona_root,
         out_dir=out_dir,
@@ -870,12 +1132,23 @@ def main() -> int:
         orig_adsp_sha=orig_adsp_sha,
     )
 
+    readiness = manifest["kona_audio_readiness"]
     print("\nAudio staging complete and verified:")
     print(f"  ADSP firmware : {adsp_fw_dir}")
     print(f"  Audio driver  : {audio_dst}")
     print(f"  Kona backup   : {os.path.join(out_dir, 'kona_orig_mbn')}")
     print(f"  Kona ADSP sha : {orig_adsp_sha}")
     print(f"  Pipa ADSP sha : {pipa_adsp_sha}")
+    print(
+        f"  ADSP PIL span : {manifest['adsp_elf_min_pa']}..{manifest['adsp_elf_max_pa']} "
+        f"(MemoryReservation={manifest['inf_memory_reservation']})"
+    )
+    print(
+        f"  WCD9380/DMIC  : {readiness['kona_infs_present']}/{readiness['kona_infs_total']} Kona INFs present, "
+        f"missing_acdb={readiness['acdb_mtp_missing']}, pdr_jsns={readiness['adsp_pdr_jsns']}"
+    )
+    if readiness["kona_infs_missing"]:
+        print(f"  WARNING       : Missing Kona audio INFs: {readiness['kona_infs_missing']}")
     print("  IMPORTANT     : Run resign_adsp_ext_win.ps1 on Windows with WDK before installing qcsubsys_ext_adsp8250.inf.")
     return 0
 

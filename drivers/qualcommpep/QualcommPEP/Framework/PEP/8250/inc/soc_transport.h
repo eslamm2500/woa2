@@ -15,3 +15,5 @@ NTSTATUS molokai_transport_set_level(_In_ ULONG domain, _In_ ULONG level);
 NTSTATUS molokai_transport_get_level(_In_ ULONG domain, _Out_ ULONG* level);
 const scmi_perf_domain_t* molokai_transport_domain(_In_ ULONG domain);
 ULONG molokai_transport_latency(ULONG domain);
+VOID molokai_transport_set_profile(_In_ ULONG profile);
+ULONG molokai_transport_get_profile(VOID);

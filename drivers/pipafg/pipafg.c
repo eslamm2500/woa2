@@ -51,6 +51,10 @@ typedef struct _BATT_CTX {
     WDFWORKITEM sampleWork;
     BATT_SAMPLE cachedSample;
     BATT_SAMPLE lastNotifySample;
+    ULONG     lastPubSocPct;
+    LONG      lastPubTempDeciC;
+    BOOLEAN   lastPubOnline;
+    BOOLEAN   havePublished;
     LONG      sid2Apid[256];
 } BATT_CTX, *PBATT_CTX;
 WDF_DECLARE_CONTEXT_TYPE_WITH_NAME(BATT_CTX, BattCtx)
@@ -117,33 +121,66 @@ static NTSTATUS SpmiRead(PBATT_CTX c, UCHAR sid, USHORT addr, UCHAR *buf, ULONG 
     return STATUS_SUCCESS;
 }
 
+static NTSTATUS SpmiReadRetry(PBATT_CTX c, UCHAR sid, USHORT addr, UCHAR *buf, ULONG len, ULONG maxAttempts)
+{
+    NTSTATUS st = STATUS_IO_DEVICE_ERROR;
+    ULONG r;
+    for (r = 0; r < maxAttempts && !NT_SUCCESS(st); r++) {
+        if (r) KeStallExecutionProcessor(150);
+        st = SpmiRead(c, sid, addr, buf, len);
+    }
+    return st;
+}
+
 static VOID SampleHardwareLocked(PBATT_CTX c, BATT_SAMPLE *s)
 {
     UCHAR b[4] = { 0 };
-    NTSTATUS st = STATUS_IO_DEVICE_ERROR;
-    ULONG raw, r;
+    NTSTATUS st;
+    ULONG raw;
+    BATT_SAMPLE prev;
+
+    WdfSpinLockAcquire(c->sampleLock);
+    prev = c->cachedSample;
+    WdfSpinLockRelease(c->sampleLock);
 
     RtlZeroMemory(s, sizeof(*s));
-    for (r = 0; r < 5 && !NT_SUCCESS(st); r++) {                 /* BATT_MONOTONIC_SOC; the bus is shared, retry */
-        if (r) KeStallExecutionProcessor(200);
-        st = SpmiRead(c, 2, 0x4009, b, 2);
-    }
+    st = SpmiReadRetry(c, 2, 0x4009, b, 2, 5);                   /* BATT_MONOTONIC_SOC; shared SPMI bus */
     if (NT_SUCCESS(st)) {
         raw = b[0] < b[1] ? b[0] : b[1];
         s->socPermille = raw <= 1 ? 0 : ((raw - 1) * 1000 + 126) / 253;
         if (s->socPermille > 1000) s->socPermille = 1000;
         s->ok = TRUE;
     }
-    if (NT_SUCCESS(SpmiRead(c, 2, 0x41A0, b, 2)))             /* voltage, 122.07 uV/LSB */
+    if (NT_SUCCESS(SpmiReadRetry(c, 2, 0x41A0, b, 2, 3)))        /* voltage, 122.07 uV/LSB */
         s->mV = (ULONG)(((ULONGLONG)(b[1] << 8 | b[0]) * 122070) / 1000000);
-    if (NT_SUCCESS(SpmiRead(c, 2, 0x41A2, b, 2)))             /* current, 488.281 uA/LSB, + = discharge */
+    else if (prev.ok)
+        s->mV = prev.mV;
+
+    if (NT_SUCCESS(SpmiReadRetry(c, 2, 0x41A2, b, 2, 3)))        /* current, 488.281 uA/LSB, + = discharge */
         s->mA = (LONG)(((LONGLONG)(SHORT)(b[1] << 8 | b[0]) * 488281) / 1000000);
-    if (NT_SUCCESS(SpmiRead(c, 2, 0x4288, b, 2)))             /* ADC_RR batt temp, degC */
-        s->tempDeciC = (LONG)(SHORT)(b[1] << 8 | b[0]) * 10;
-    if (NT_SUCCESS(SpmiRead(c, 2, 0x1310, b, 1)))             /* USBIN_INT_RT_STS: plugin bit4 */
+    else if (prev.ok)
+        s->mA = prev.mA;
+
+    if (NT_SUCCESS(SpmiReadRetry(c, 2, 0x4288, b, 2, 3))) {      /* ADC_RR batt temp, degC */
+        LONG tDeciC = (LONG)(SHORT)(b[1] << 8 | b[0]) * 10;
+        if (tDeciC >= -400 && tDeciC <= 1250) {
+            s->tempDeciC = tDeciC;
+        } else if (prev.ok) {
+            s->tempDeciC = prev.tempDeciC;
+        }
+    } else if (prev.ok) {
+        s->tempDeciC = prev.tempDeciC;
+    }
+
+    if (NT_SUCCESS(SpmiReadRetry(c, 2, 0x1310, b, 1, 3)))        /* USBIN_INT_RT_STS: plugin bit4 */
         s->online = (b[0] & 0x10) != 0;
-    if (NT_SUCCESS(SpmiRead(c, 2, 0x1006, b, 1)))
+    else if (prev.ok)
+        s->online = prev.online;
+
+    if (NT_SUCCESS(SpmiReadRetry(c, 2, 0x1006, b, 1, 3)))
         s->chgState = b[0] & 7;
+    else if (prev.ok)
+        s->chgState = prev.chgState;
 }
 
 static VOID GetCachedSample(PBATT_CTX c, BATT_SAMPLE *s)
@@ -262,8 +299,12 @@ static NTSTATUS QueryInformation(PVOID ctx, ULONG tag, BATTERY_QUERY_INFORMATION
     }
     case BatteryTemperature: {
         ULONG k;                                  /* tenths of a Kelvin */
+        LONG deciK;
         Sample(c, &s);
-        k = (ULONG)(s.tempDeciC + 2731);
+        if (!s.ok) return STATUS_DEVICE_NOT_READY;
+        deciK = s.tempDeciC + 2731;
+        if (deciK < 0) deciK = 0;
+        k = (ULONG)deciK;
         return CopyOut(buf, bufLen, &k, sizeof(k), ret);
     }
     case BatteryDeviceName:       { static const WCHAR n[] = L"pipa Battery";   return CopyOut(buf, bufLen, (PVOID)n, sizeof(n), ret); }
@@ -368,6 +409,41 @@ VOID BattIfWork(WDFWORKITEM w)
     DumpInterfaces(c);
 }
 
+static VOID PublishFgTelemetryRegistry(PBATT_CTX c, const BATT_SAMPLE *s)
+{
+    WDFKEY k;
+    UNICODE_STRING u;
+    ULONG socPct;
+
+    if (KeGetCurrentIrql() != PASSIVE_LEVEL || !s->ok) return;
+    socPct = (s->socPermille + 5u) / 10u;
+    if (socPct > 100u) socPct = 100u;
+
+    if (c->havePublished &&
+        c->lastPubSocPct == socPct &&
+        c->lastPubTempDeciC == s->tempDeciC &&
+        c->lastPubOnline == s->online) {
+        return;
+    }
+
+    if (!NT_SUCCESS(WdfDriverOpenParametersRegistryKey(
+            WdfDeviceGetDriver(c->dev), KEY_WRITE, WDF_NO_OBJECT_ATTRIBUTES, &k))) {
+        return;
+    }
+
+    RtlInitUnicodeString(&u, L"FgSocPct");   (VOID)WdfRegistryAssignULong(k, &u, socPct);
+    RtlInitUnicodeString(&u, L"FgTempCx10"); (VOID)WdfRegistryAssignULong(k, &u, (ULONG)s->tempDeciC);
+    RtlInitUnicodeString(&u, L"FgOnline");   (VOID)WdfRegistryAssignULong(k, &u, s->online ? 1u : 0u);
+    RtlInitUnicodeString(&u, L"FgVbatMv");   (VOID)WdfRegistryAssignULong(k, &u, s->mV);
+    RtlInitUnicodeString(&u, L"FgIbatMa");   (VOID)WdfRegistryAssignULong(k, &u, (ULONG)s->mA);
+    WdfRegistryClose(k);
+
+    c->lastPubSocPct = socPct;
+    c->lastPubTempDeciC = s->tempDeciC;
+    c->lastPubOnline = s->online;
+    c->havePublished = TRUE;
+}
+
 VOID BattSampleWork(WDFWORKITEM w)
 {
     PBATT_CTX c = BattCtx(WdfWorkItemGetParentObject(w));
@@ -380,6 +456,7 @@ VOID BattSampleWork(WDFWORKITEM w)
     if (!c->core || !c->obs) return;
 
     Sample(c, &cur);
+    PublishFgTelemetryRegistry(c, &cur);
 
     WdfSpinLockAcquire(c->sampleLock);
     notifyArmedCopy = c->notifyArmed;
@@ -437,6 +514,7 @@ NTSTATUS BattPrepare(WDFDEVICE dev, WDFCMRESLIST raw, WDFCMRESLIST xlat)
     LOG("spmi arb version %08X (kdquick)", RR(c->core, 0));
     CacheSid2Apids(c);
     Sample(c, &s);
+    PublishFgTelemetryRegistry(c, &s);
     WdfSpinLockAcquire(c->sampleLock);
     c->lastNotifySample = s;
     c->haveLastNotify = TRUE;
@@ -473,6 +551,10 @@ NTSTATUS BattD0Entry(WDFDEVICE dev, WDF_POWER_DEVICE_STATE prev)
     PBATT_CTX c = BattCtx(dev);
     (VOID)InterlockedExchange(&c->active, 1);
     if (prev != WdfPowerDeviceD3Final) {
+        /* Force one fresh post-sleep notification even if SoC changed by < 0.5% */
+        WdfSpinLockAcquire(c->sampleLock);
+        c->haveLastNotify = FALSE;
+        WdfSpinLockRelease(c->sampleLock);
         if (c->sampleWork) WdfWorkItemEnqueue(c->sampleWork);
         if (c->timer) (VOID)WdfTimerStart(c->timer, WDF_REL_TIMEOUT_IN_MS(POLL_MS));
     }
@@ -494,6 +576,7 @@ NTSTATUS BattRelease(WDFDEVICE dev, WDFCMRESLIST xlat)
 {
     PBATT_CTX c = BattCtx(dev);
     BOOLEAN passive = (KeGetCurrentIrql() == PASSIVE_LEVEL) ? TRUE : FALSE;
+    PUCHAR coreMap, obsMap;
     UNREFERENCED_PARAMETER(xlat);
     (VOID)InterlockedExchange(&c->active, 0);
     if (c->timer) (VOID)WdfTimerStop(c->timer, passive);
@@ -502,8 +585,12 @@ NTSTATUS BattRelease(WDFDEVICE dev, WDFCMRESLIST xlat)
         if (c->ifWork) WdfWorkItemFlush(c->ifWork);
     }
     if (c->classHandle) { BatteryClassUnload(c->classHandle); c->classHandle = NULL; }
-    if (c->core) { MmUnmapIoSpace(c->core, SPMI_CORE_SZ); c->core = NULL; }
-    if (c->obs)  { MmUnmapIoSpace(c->obs, SPMI_OBS_SZ); c->obs = NULL; }
+    if (passive) WdfWaitLockAcquire(c->waitLock, NULL);
+    coreMap = c->core; c->core = NULL;
+    obsMap  = c->obs;  c->obs  = NULL;
+    if (passive) WdfWaitLockRelease(c->waitLock);
+    if (coreMap) MmUnmapIoSpace(coreMap, SPMI_CORE_SZ);
+    if (obsMap)  MmUnmapIoSpace(obsMap, SPMI_OBS_SZ);
     return STATUS_SUCCESS;
 }
 

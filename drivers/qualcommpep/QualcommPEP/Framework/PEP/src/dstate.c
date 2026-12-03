@@ -839,6 +839,10 @@ static VOID pep_dpm_record_notify(pep_devnode_t* n, const pep_dev_power_state_t*
 }
 
 #if defined(PEP_TARGET_8250)
+#include "ufs_hc_guard.h"
+static volatile LONG g_ufs_dstate_hw_off;
+static volatile LONG g_ufs_dstate_faulted;
+
 static BOOLEAN pep_8250_is_ufs_d(_In_ const UNICODE_STRING* p)
 {
     static const WCHAR id[] = L"\\_SB.UFS0";
@@ -874,13 +878,54 @@ ULONG_PTR pep_dev_power_state(_Inout_opt_ PVOID data)
 
     pep_dpm_record_notify(n, p);
 #if defined(PEP_TARGET_8250)
-    /* SM8250 bring-up: a UFS D3->D0 cycle (LDO6_A/LDO17_A to 0 V per the Kona descriptor) leaves
-     * the boot disk's host controller in UPMCRS fatal error -> I/O hang. Keep UFS powered:
-     * acknowledge its D-states without hardware actions (registry UfsDStateControl=1 opts in). */
-    if (!p->system_transition && pep_8250_is_ufs_d(&n->instance_path) &&
-        registry_query_u_long(L"UfsDStateControl", 0u) == 0u) {
-        pep_sync_dpm_end(n);
-        return 1;
+    /* SM8250 UFS D-state safe control:
+     * Default UfsDStateControl=0 keeps UFS rails powered (safest for retail pipa).
+     * When UfsDStateControl=1, inspect UFSHCI (0x01D84000) before Dx power-down (refuse while
+     * doorbells are non-zero, UIC busy, or HCE=1 unless UfsAllowD3WhileHce=1), enforce post-D0
+     * regulator settle delay (UfsD0SettleDelayUs, default 2000 us), and latch off on UPMCRS=5. */
+    if (!p->system_transition && pep_8250_is_ufs_d(&n->instance_path)) {
+        if (registry_query_u_long(L"UfsDStateControl", 0u) == 0u ||
+            InterlockedCompareExchange(&g_ufs_dstate_faulted, 0, 0) != 0) {
+            pep_sync_dpm_end(n);
+            return 1;
+        }
+        if (p->power_state != PowerDeviceD0) {
+            ufs_hc_snapshot_t snap;
+            BOOLEAN allow_hce = (registry_query_u_long(L"UfsAllowD3WhileHce", 0u) != 0u);
+            if (!ufs_hc_safe_to_gate_dstate(allow_hce, &snap)) {
+                TraceEvents(TRACE_LEVEL_WARNING, TRACE_POWER,
+                            "dpm: UFS Dx hardware gate skipped hce=0x%08lX hcs=0x%08lX "
+                            "utrl=0x%08lX utmrl=0x%08lX",
+                            snap.hce, snap.hcs, snap.utrldbr, snap.utmrldbr);
+                pep_sync_dpm_end(n);
+                return 1;
+            }
+            pep_handle_dev_power_system_transition(p, n);
+            result = pep_dev_power_state_dx_transition(p, n) ? 1u : 0u;
+            if (result)
+                InterlockedExchange(&g_ufs_dstate_hw_off, 1);
+            pep_sync_dpm_end(n);
+            return result;
+        } else {
+            ufs_hc_snapshot_t snap;
+            if (InterlockedExchange(&g_ufs_dstate_hw_off, 0) == 0) {
+                pep_sync_dpm_end(n);
+                return 1;
+            }
+            pep_handle_dev_power_system_transition(p, n);
+            result = pep_dev_power_state_d0_transition(p, n) ? 1u : 0u;
+            if (!result ||
+                !ufs_hc_post_restore_healthy(registry_query_u_long(L"UfsD0SettleDelayUs", 2000u),
+                                             &snap)) {
+                InterlockedExchange(&g_ufs_dstate_faulted, 1);
+                TraceEvents(TRACE_LEVEL_WARNING, TRACE_POWER,
+                            "dpm: UFS D0 restore unhealthy result=%Iu hce=0x%08lX hcs=0x%08lX "
+                            "ie=0x%08lX (latching D-state gating off)",
+                            result, snap.hce, snap.hcs, snap.ie);
+            }
+            pep_sync_dpm_end(n);
+            return result;
+        }
     }
 #endif
     pep_handle_dev_power_system_transition(p, n);

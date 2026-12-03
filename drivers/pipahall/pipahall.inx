@@ -1,0 +1,61 @@
+;
+; pipahall.inx - Magnetic Hall Cover (Lid) Sensor driver for Xiaomi Pad 6 (pipa)
+; Binds to ACPI\PIPA0C0D (\_SB.HALL, TLMM GPIO 110 ActiveLow PullUp, 15 ms debounce)
+; and exposes GUID_DEVICE_LID to Windows Power Manager.
+;
+[Version]
+Signature   = "$WINDOWS NT$"
+Class       = System
+ClassGuid   = {4d36e97d-e325-11ce-bfc1-08002be10318}
+Provider    = %Mfg%
+CatalogFile = pipahall.cat
+DriverVer   = 12/03/2026,1.0.0.1
+PnpLockdown = 1
+
+[DestinationDirs]
+DefaultDestDir = 13
+
+[SourceDisksNames]
+1 = %Disk%,,,""
+
+[SourceDisksFiles]
+pipahall.sys = 1,,
+
+[Manufacturer]
+%Mfg% = Std,NTARM64.10.0...16299
+
+[Std.NTARM64.10.0...16299]
+%Desc% = PipaHall_Inst, ACPI\PIPA0C0D
+
+[PipaHall_Inst.NT]
+CopyFiles = PipaHall_Files
+
+[PipaHall_Files]
+pipahall.sys
+
+[PipaHall_Inst.NT.Services]
+AddService = pipahall, 0x00000002, PipaHall_Svc
+
+[PipaHall_Svc]
+DisplayName   = %Desc%
+ServiceType   = 1
+StartType     = 3
+ErrorControl  = 1
+ServiceBinary = %13%\pipahall.sys
+AddReg        = PipaHall_Params
+
+[PipaHall_Params]
+HKR, Parameters, EnableLidEvent, 0x00010001, 1
+HKR, Parameters, ActiveLow,      0x00010001, 1
+HKR, Parameters, DebounceMs,     0x00010001, 15
+
+[PipaHall_Inst.NT.Wdf]
+KmdfService = pipahall, PipaHall_Wdf
+
+[PipaHall_Wdf]
+KmdfLibraryVersion = $KMDFVERSION$
+
+[Strings]
+Mfg  = "woa-pipa"
+Disk = "pipahall install disk"
+Desc = "pipa Magnetic Hall Cover Sensor (Lid)"

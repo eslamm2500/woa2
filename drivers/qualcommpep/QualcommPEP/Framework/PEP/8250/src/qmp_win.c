@@ -39,7 +39,10 @@ typedef struct qmp_win {
     PVOID handle;
     ipcc_interface_t ipcc;
 #if defined(PEP_TARGET_8250)
-    volatile ULONG* doorbell; /* SM8250: APCS IPC register (0x17C0000C), mapped in open_ipcc */
+    /* SM8250: default IPCC MPROC SEND_ID (0x0040800C, sm8250.dtsi ipcc@408000);
+     * optional fallback QmpDoorbellMode=1 -> APCS IPC (0x17C0000C). */
+    volatile ULONG* doorbell;
+    ULONG doorbell_mode;
 #endif
     qmp_t transport;
     qmp_interface_t interface;
@@ -84,11 +87,18 @@ static int kick_qmp(void* context)
 
     KeMemoryBarrier();
 #if defined(PEP_TARGET_8250)
-    /* SM8250 has no IPCC: AOP is signalled through the APCS IPC register (Linux qcom_aoss
-     * "mboxes = <&apss_shared 0>"). _DSM signal = bit in APCS IPC register 0x17C0000C. */
     if (!ctx->doorbell)
         return 1;
-    WRITE_REGISTER_ULONG((PULONG)ctx->doorbell, 1u << (ctx->signal & 31u));
+    if (ctx->doorbell_mode == 1u) {
+        /* Legacy APCS IPC fallback (QmpDoorbellMode=1): bit mask in 0x17C0000C. */
+        WRITE_REGISTER_ULONG((PULONG)ctx->doorbell, 1u << (ctx->signal & 31u));
+    } else {
+        /* SM8250 IPCC MPROC SEND_ID (0x0040800C): (client_id << 16) | signal_id.
+         * sm8250.dtsi aoss_qmp: IPCC_CLIENT_AOP=0, IPCC_MPROC_SIGNAL_GLINK_QMP=0. */
+        ULONG send_val = ((ctx->client & 0xffffu) << 16) | (ctx->signal & 0xffffu);
+        WRITE_REGISTER_ULONG((PULONG)ctx->doorbell, send_val);
+    }
+    KeMemoryBarrier();
     return 0;
 #else
     return ctx->ipcc.trigger(ctx->handle, ctx->client, ctx->signal, ctx->signal) != 0;
@@ -138,21 +148,15 @@ static NTSTATUS result_status(enum qmp_result result)
     }
 }
 
-static int32_t send_qmp(void* context, const char* message, uint32_t length)
+static NTSTATUS send_qmp_locked_internal(qmp_win_t* ctx, const char* message, uint32_t length)
 {
-    qmp_win_t* ctx = context;
     enum qmp_result result = QMP_NOT_READY;
     NTSTATUS status;
 
-    if (!ctx || !message || !length || length > QMP_MESSAGE_SIZE)
-        return (int32_t)STATUS_INVALID_PARAMETER;
+    if (!ctx || !message || !length || length > QMP_MAX_PACKET_SIZE)
+        return STATUS_INVALID_PARAMETER;
     if (KeGetCurrentIrql() != PASSIVE_LEVEL)
-        return (int32_t)STATUS_INVALID_DEVICE_STATE;
-
-    /* acquire the power reference before the transport lock. */
-    status = WdfDeviceStopIdle(ctx->dev, TRUE);
-    if (!NT_SUCCESS(status))
-        return (int32_t)status;
+        return STATUS_INVALID_DEVICE_STATE;
 
     lock_qmp(ctx);
     if (ctx->available)
@@ -167,6 +171,25 @@ static int32_t send_qmp(void* context, const char* message, uint32_t length)
                     "qmp: transfer complete epoch=%llu bytes=%u", ctx->epoch, length);
     }
     unlock_qmp(ctx);
+    return status;
+}
+
+static int32_t send_qmp(void* context, const char* message, uint32_t length)
+{
+    qmp_win_t* ctx = context;
+    NTSTATUS status;
+
+    if (!ctx || !message || !length || length > QMP_MAX_PACKET_SIZE)
+        return (int32_t)STATUS_INVALID_PARAMETER;
+    if (KeGetCurrentIrql() != PASSIVE_LEVEL)
+        return (int32_t)STATUS_INVALID_DEVICE_STATE;
+
+    /* acquire the power reference before the transport lock. */
+    status = WdfDeviceStopIdle(ctx->dev, TRUE);
+    if (!NT_SUCCESS(status))
+        return (int32_t)status;
+
+    status = send_qmp_locked_internal(ctx, message, length);
     WdfDeviceResumeIdle(ctx->dev);
     return (int32_t)status;
 }
@@ -318,12 +341,20 @@ static NTSTATUS open_ipcc(qmp_win_t* ctx)
 {
 #if defined(PEP_TARGET_8250)
     PHYSICAL_ADDRESS bell;
-    /* only the APCS shared IPC register is accepted as a doorbell on this target. */
-    /* _DSM protocol/client are ignored; signal = APCS IPC bit (0 for AOP on SM8250). */
-    if (ctx->signal > 31u)
-        return STATUS_DEVICE_CONFIGURATION_ERROR;
-    bell.QuadPart = 0x17C0000CLL; /* APCS_ALIAS0_IPC_INTERRUPT (Linux apss_shared + 0xc) */
-    ctx->doorbell = (volatile ULONG*)MmMapIoSpaceEx(bell, sizeof(ULONG), PAGE_READWRITE | PAGE_NOCACHE);
+    ULONG mode = registry_query_u_long(L"QmpDoorbellMode", 0u);
+    ctx->doorbell_mode = (mode == 1u) ? 1u : 0u;
+    if (ctx->doorbell_mode == 1u) {
+        if (ctx->signal > 31u)
+            return STATUS_DEVICE_CONFIGURATION_ERROR;
+        bell.QuadPart = 0x17C0000CLL; /* Legacy APCS IPC fallback */
+    } else {
+        if (ctx->client > 0xffffu || ctx->signal > 0xffffu)
+            return STATUS_DEVICE_CONFIGURATION_ERROR;
+        /* SM8250 IPCC MPROC SEND_ID (sm8250.dtsi ipcc@408000 + 0x0C) */
+        bell.QuadPart = 0x0040800CLL;
+    }
+    ctx->doorbell =
+        (volatile ULONG*)MmMapIoSpaceEx(bell, sizeof(ULONG), PAGE_READWRITE | PAGE_NOCACHE);
     return ctx->doorbell ? STATUS_SUCCESS : STATUS_INSUFFICIENT_RESOURCES;
 #else
     WDF_OBJECT_ATTRIBUTES attrs;
@@ -439,4 +470,61 @@ void qmp_win_cleanup(WDFDEVICE dev)
     qmp_win_release(dev);
     get_dev_ctx(dev)->qmp = NULL;
     ExFreePoolWithTag(ctx, POOL_TAG);
+}
+
+static BOOLEAN qmp_append_str(char* dst, uint32_t cap, uint32_t* pos, const char* src)
+{
+    if (!dst || !pos || !src)
+        return FALSE;
+    while (*src) {
+        if (*pos + 1u >= cap)
+            return FALSE;
+        dst[(*pos)++] = *src++;
+    }
+    dst[*pos] = '\0';
+    return TRUE;
+}
+
+BOOLEAN qmp_win_is_ready(WDFDEVICE dev)
+{
+    qmp_win_t* ctx = get_qmp(dev);
+    BOOLEAN ready;
+    if (!ctx || KeGetCurrentIrql() != PASSIVE_LEVEL)
+        return FALSE;
+    lock_qmp(ctx);
+    ready = ctx->available && ctx->mapping != NULL;
+    unlock_qmp(ctx);
+    return ready;
+}
+
+NTSTATUS qmp_win_send(WDFDEVICE dev, const char* message, uint32_t length)
+{
+    qmp_win_t* ctx = get_qmp(dev);
+    if (!ctx)
+        return STATUS_DEVICE_NOT_READY;
+    return send_qmp_locked_internal(ctx, message, length);
+}
+
+NTSTATUS qmp_win_send_load_state(WDFDEVICE dev, const char* subsystem, BOOLEAN on)
+{
+    char buf[QMP_MAX_PACKET_SIZE];
+    uint32_t pos = 0u;
+    if (!dev || !subsystem || !subsystem[0])
+        return STATUS_INVALID_PARAMETER;
+    if (!qmp_append_str(buf, sizeof(buf), &pos, "{class: image, res: load_state, name: ") ||
+        !qmp_append_str(buf, sizeof(buf), &pos, subsystem) ||
+        !qmp_append_str(buf, sizeof(buf), &pos, on ? ", val: on}" : ", val: off}"))
+        return STATUS_BUFFER_OVERFLOW;
+    return qmp_win_send(dev, buf, pos + 1u);
+}
+
+NTSTATUS qmp_win_send_standby_hint(WDFDEVICE dev, BOOLEAN entering_standby)
+{
+    static const char qdss_off[] = "{class: clock, res: qdss, val: 0}";
+    static const char qdss_on[] = "{class: clock, res: qdss, val: 1}";
+    if (!dev)
+        return STATUS_INVALID_PARAMETER;
+    if (entering_standby)
+        return qmp_win_send(dev, qdss_off, (uint32_t)sizeof(qdss_off));
+    return qmp_win_send(dev, qdss_on, (uint32_t)sizeof(qdss_on));
 }

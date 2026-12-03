@@ -116,3 +116,61 @@ Offline registry parameters configured:
    - Ensure the running `qcpep.sys` includes active `PPP_RESOURCE_ID_LDO5_A`, `PPP_RESOURCE_ID_LDO9_A`, and `PPP_RESOURCE_ID_LDO16_A` votes with `PcieKeepOn=1` and `WcnVoteLdo16a=1`.
 4. **Connected with weak RF signal or missing/generic MAC address:**
    - Stock Xiaomi Pad 6 calibration (`bdwlan`) or `wlan_mac.bin` from `persist` may be needed if the generic Qualcomm board data does not match `pipa`'s RF front-end.
+5. **Wi-Fi connects to AP, but Windows reports "No Internet":**
+   - Run the Phase 13 live diagnostic and auto-remediation script below (`RUN_PHASE13_WIFI_DIAG.bat`).
+
+---
+
+## 5. Live Wi-Fi Diagnostics & Auto-Remediation (`phase13_wifi_diag.ps1`)
+
+When QCA6390 enumerates and associates with an AP but traffic stalls or Windows shows **"Connected, No Internet"**, run `scripts\windows\RUN_PHASE13_WIFI_DIAG.bat` (or `phase13_wifi_diag.ps1`) inside Windows on the tablet as Administrator:
+
+```bat
+:: Read-only full diagnostic report (saved to C:\woa_pipa_check\wifi_diag_<timestamp>.txt)
+scripts\windows\RUN_PHASE13_WIFI_DIAG.bat
+
+:: Auto-remediation: disables NDIS IPv4/IPv6 Checksum, LSOv2, and RSC hardware offloads,
+:: restarts the adapter, flushes DNS, renews DHCP if needed, and re-tests connectivity
+scripts\windows\RUN_PHASE13_WIFI_DIAG.bat -Fix
+
+:: Also apply fallback DNS (1.1.1.1 / 8.8.8.8) if gateway/public IP works but DNS fails,
+:: and disable adapter power-saving sleep
+scripts\windows\RUN_PHASE13_WIFI_DIAG.bat -Fix -FixDns -DisablePowerSave
+```
+
+### What `phase13_wifi_diag.ps1` Checks
+1. **UEFI `PipaPcieStatus`:** Verifies `Step >= 7`, `DL_Active=True`, `Bus1Id=0x110117CB`, and `ClockErrors=0`.
+2. **APPS SMMU & Power Rails:** Confirms `pipapwr.sys` (`ACPI\PIPA6390`) is running (maps PCIe0 Stream IDs `0x1C00` and `0x1C01` individually without SMR conflicts, and re-verifies mappings + `WLAN_EN` on resume) and checks `qcpep` `PcieKeepOn=1` / `WcnVoteLdo16a=1`.
+3. **QCA6390 Driver & PnP State:** Verifies `PCI\VEN_17CB&DEV_1101` status, driver version, and `Get-NetAdapter` link state.
+4. **MAC Address Validity:** Flags all-zero, all-FF, multicast, or generic Qualcomm placeholder OUIs (`00:03:7F`, `00:0A:F5`, `02:00:00`) that some routers reject.
+5. **NDIS Hardware Offloads:** With non-coherent PCIe0 (`PCI0._CCA = 0`), hardware TCP/UDP/IP checksum offload, LSOv2, and RSC can corrupt data frames while management frames still pass (producing *"Connected, No Internet"*). `-Fix` disables these offloads cleanly.
+6. **Layered IPv4/IPv6/DHCP/DNS/NCSI Connectivity:** Detects APIPA (`169.254.x.x`), tests gateway ICMP, public IP (`1.1.1.1`/`8.8.8.8`), DNS resolution (`www.msftconnecttest.com`), and HTTP NCSI connectivity, plus dumps the last 20 relevant System Event Log warnings/errors.
+
+---
+
+## 6. Bluetooth Factory `BD_ADDR` & Stability (`pipapwr.sys` / `import_bt_mac.ps1`)
+
+`pipapwr.sys` resolves the QCA6390 Bluetooth `BD_ADDR` in the following precedence order (all sources validated non-zero and non-`FF:FF:FF:FF:FF:FF`):
+
+1. **Service Registry Override:** `HKLM\SYSTEM\CurrentControlSet\Services\pipapwr\Parameters` (`BdAddrLo` + `BdAddrHi` `REG_DWORD`, little-endian).
+2. **Staged Factory NV File:** `\SystemRoot\System32\drivers\bt_nv.bin` — accepts Qualcomm Android `persist/bluetooth/.bt_nv.bin` TLV format (`01 01 06 <6-byte LE MAC>`), a raw 6-byte LE binary file, or an ASCII MAC file (`AA:BB:CC:DD:EE:FF`).
+3. **Device Hardware Key:** Previously stored `BdAddrLo` / `BdAddrHi` under the `ACPI\PIPA6390` device parameters key.
+4. **Fallback:** Generates a stable locally-administered address (`22:xx:...`) and persists it to the device hardware key.
+
+### Importing the Tablet's Factory `BD_ADDR` from Android `persist`
+Copy `/mnt/vendor/persist/bluetooth/.bt_nv.bin` from Android (or note your factory BT MAC from Android Settings) and run `scripts\windows\import_bt_mac.ps1`:
+
+```powershell
+# Online (inside Windows on tablet): stage C:\Windows\System32\drivers\bt_nv.bin
+.\scripts\windows\import_bt_mac.ps1 -BtNvPath D:\persist\bluetooth\.bt_nv.bin
+
+# Or specify the factory MAC directly and also write Services\pipapwr\Parameters registry values
+.\scripts\windows\import_bt_mac.ps1 -MacAddress "AA:BB:CC:DD:EE:FF" -WriteRegistry
+
+# Offline (from PC while tablet is in UEFI Mass Storage mode, Windows partition mounted as E:\)
+.\scripts\windows\import_bt_mac.ps1 -BtNvPath .\bt_nv.bin -WinRoot E:\ -WriteRegistry
+```
+
+### Stability Hardening Notes (`pipapwr` / `pipabt`)
+- **RX/TX & IBS Concurrency:** `pipapwr.sys` caps GENI UART spin-waits under `txLock` (`5 ms` for 1-byte IBS wake/sleep, `20 ms`/`150 ms` for HCI frames) to prevent `DPC_WATCHDOG_VIOLATION`, wakes pending `WriteHci` callers on simultaneous controller `0xFD` wake indications, guards `c->se` under locks in `ParseByte`/`RxPoll`/`PwrRelease`, flushes stale parked HCI packets on teardown/resume recovery, and enlarges the H4 ACL buffer (`1024`-byte payload, `16 KB` RX ring) for phone pairing / A2DP bursts.
+- **`pipabt.sys` Isolation:** With default `EnableLegacyBtProbe=0`, `pipabt.sys` now skips opening the UART6 `SerCx2` target in `BtPrepare`, avoiding any handle/power conflict with `pipapwr.sys` driving QUP0 SE6 directly.

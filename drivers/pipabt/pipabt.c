@@ -117,12 +117,18 @@ NTSTATUS BtAdd(WDFDRIVER drv, PWDFDEVICE_INIT init)
     return WdfDeviceCreate(&init, &a, &dev);
 }
 
+static BOOLEAN QueryEnableLegacyBtProbe(WDFDEVICE dev);
+
 NTSTATUS BtPrepare(WDFDEVICE dev, WDFCMRESLIST raw, WDFCMRESLIST xl)
 {
     PDEV_CTX c = GetCtx(dev); ULONG i; NTSTATUS st; BOOLEAN have = FALSE;
     WDF_OBJECT_ATTRIBUTES a; WDF_IO_TARGET_OPEN_PARAMS op; UNICODE_STRING path;
     DECLARE_UNICODE_STRING_SIZE(buf, RESOURCE_HUB_PATH_SIZE);
     UNREFERENCED_PARAMETER(raw);
+    if (!QueryEnableLegacyBtProbe(dev)) {
+        LOG("legacy BT probe disabled: skipping UART6 open (pipapwr owns QUP0 SE6)");
+        return STATUS_SUCCESS;
+    }
     for (i = 0; i < WdfCmResourceListGetCount(xl); i++) {
         PCM_PARTIAL_RESOURCE_DESCRIPTOR r = WdfCmResourceListGetDescriptor(xl, i);
         if (r->Type == CmResourceTypeConnection && r->u.Connection.Class == CM_RESOURCE_CONNECTION_CLASS_SERIAL &&
@@ -182,7 +188,7 @@ NTSTATUS BtD0(WDFDEVICE dev, WDF_POWER_DEVICE_STATE prev)
     UNREFERENCED_PARAMETER(prev);
 
     enableLegacyProbe = QueryEnableLegacyBtProbe(dev);
-    if (!enableLegacyProbe) {
+    if (!enableLegacyProbe || !c->uart) {
         LOG("legacy BT probe disabled (pipapwr owns QCA6390 BT)");
         return STATUS_SUCCESS;
     }

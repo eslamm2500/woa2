@@ -141,3 +141,5 @@ NTSTATUS dcvs_set_policy(_In_ ULONG flags, _In_ ULONG enable_perf_selection,
                          _In_ ULONG enable_thermal_perf_selection, _In_ ULONG thermal_hot_deci_c,
                          _In_ ULONG thermal_critical_deci_c, _In_ ULONG thermal_cap_hot_percent,
                          _In_ ULONG thermal_cap_critical_percent);
+NTSTATUS dcvs_set_perf_profile(_In_ ULONG profile);
+ULONG dcvs_get_perf_profile(VOID);

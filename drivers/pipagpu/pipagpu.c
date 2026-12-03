@@ -328,6 +328,7 @@ typedef NTSTATUS (NTAPI *FLUSH_ICACHE_FN)(HANDLE, PVOID, SIZE_T);   /* resolved 
 #define SCM_SVC_BOOT 0x01u
 #define SCM_SVC_PIL  0x02u
 #define SCM_SVC_INFO 0x06u
+#define VIDEO_PAS_ID 9u
 #define GPU_PAS_ID   13u
 
 static VOID InitSmcThunk(VOID)
@@ -520,6 +521,10 @@ static ULONG ZapLoadSegments(PUCHAR mdt, ULONG mlen, ULONG *memSetupStatus)
         if (ph[0] != 1 || ((ph[6] >> 24) & 7u) == 2u) {
             continue;      /* PT_LOAD, not the hash segment */
         }
+        if (ph[5] > 0xFFFFFFFFu - ph[3]) {
+            LOG("zap: segment %lu paddr+memsz overflow", i);
+            return 0;
+        }
         if (ph[3] < minpa) {
             minpa = ph[3];
         }
@@ -590,15 +595,16 @@ static VOID ZapProbeThread(PVOID ctx)
     ULONG mlen = 0, i;
     NTSTATUS st = STATUS_UNSUCCESSFUL;
     PHYSICAL_ADDRESS lo, hi, bnd, pa;
-    ULONG64 r = 0;
-    LONG64 s;
+    ULONG64 r = 0, rVenus = 0;
+    LONG64 s, sVenus;
     ULONG scmPasSupported = 0;
+    ULONG venusPasSupported = 0;
     ULONG zapMdtStatus = PIPAGPU_STATUS_NOT_RUN;
     ULONG zapMdtSize = 0;
     ULONG zapInitStatus = PIPAGPU_STATUS_NOT_RUN;
     ULONG zapMemSetupStatus = PIPAGPU_STATUS_NOT_RUN;
     ULONG zapSegmentsLoaded = 0;
-    PIPAGPU_REG_ENTRY regEntries[6];
+    PIPAGPU_REG_ENTRY regEntries[7];
 
     UNREFERENCED_PARAMETER(ctx);
 
@@ -615,17 +621,20 @@ static VOID ZapProbeThread(PVOID ctx)
     (VOID)ScmAvail(SCM_SVC_PIL, 0x05);        /* PAS_AUTH_AND_RESET */
     (VOID)ScmAvail(SCM_SVC_BOOT, 0x0a);       /* SET_REMOTE_STATE */
     s = Scm(SCM_SVC_PIL, 0x07, 1, GPU_PAS_ID, 0, 0, &r);
+    sVenus = Scm(SCM_SVC_PIL, 0x07, 1, VIDEO_PAS_ID, 0, 0, &rVenus);
     KeReleaseMutex(&g_ScmMutex, FALSE);
 
     scmPasSupported = (s == 0 && r != 0) ? ScmResToDword(r) : 0u;
-    LOG("scm: pas_is_supported(13) st=%lld res=%llu", s, r);
+    venusPasSupported = (sVenus == 0 && rVenus != 0) ? ScmResToDword(rVenus) : 0u;
+    LOG("scm: pas_is_supported(13/gpu) st=%lld res=%llu; pas_is_supported(9/venus) st=%lld res=%llu",
+        s, r, sVenus, rVenus);
 
     KeWaitForSingleObject(&g_StatusMutex, Executive, KernelMode, FALSE, NULL);
     g_Status.ScmPasSupported = scmPasSupported;
     KeReleaseMutex(&g_StatusMutex, FALSE);
-    regEntries[0].Name = L"ScmPasSupported";
-    regEntries[0].Value = scmPasSupported;
-    WriteStatusDwords(regEntries, 1);
+    regEntries[0].Name = L"ScmPasSupported";   regEntries[0].Value = scmPasSupported;
+    regEntries[1].Name = L"VenusPasSupported"; regEntries[1].Value = venusPasSupported;
+    WriteStatusDwords(regEntries, 2);
 
     for (i = 0; i < 120; i++) {         /* the boot volume is not readable yet when boot drivers start */
         LARGE_INTEGER d;
@@ -694,11 +703,12 @@ out:
     KeReleaseMutex(&g_StatusMutex, FALSE);
 
     regEntries[0].Name = L"ScmPasSupported";   regEntries[0].Value = scmPasSupported;
-    regEntries[1].Name = L"ZapMdtStatus";      regEntries[1].Value = zapMdtStatus;
-    regEntries[2].Name = L"ZapMdtSize";        regEntries[2].Value = zapMdtSize;
-    regEntries[3].Name = L"ZapInitStatus";     regEntries[3].Value = zapInitStatus;
-    regEntries[4].Name = L"ZapMemSetupStatus"; regEntries[4].Value = zapMemSetupStatus;
-    regEntries[5].Name = L"ZapSegmentsLoaded"; regEntries[5].Value = zapSegmentsLoaded;
+    regEntries[1].Name = L"VenusPasSupported"; regEntries[1].Value = venusPasSupported;
+    regEntries[2].Name = L"ZapMdtStatus";      regEntries[2].Value = zapMdtStatus;
+    regEntries[3].Name = L"ZapMdtSize";        regEntries[3].Value = zapMdtSize;
+    regEntries[4].Name = L"ZapInitStatus";     regEntries[4].Value = zapInitStatus;
+    regEntries[5].Name = L"ZapMemSetupStatus"; regEntries[5].Value = zapMemSetupStatus;
+    regEntries[6].Name = L"ZapSegmentsLoaded"; regEntries[6].Value = zapSegmentsLoaded;
     WriteStatusDwords(regEntries, RTL_NUMBER_OF(regEntries));
 
     if (meta) {
@@ -937,6 +947,7 @@ NTSTATUS DriverEntry(PDRIVER_OBJECT drv, PUNICODE_STRING path)
     ULONG gmuRcgCmd = 0, gmuCxCbcr = 0;
     ULONG smmuScr0 = 0, smmuIdr0 = 0;
     ULONG mdssHwVer = 0, mdpHwVer = 0;
+    ULONG dispGdscr = 0, dispMdpCbcr = 0;
     ULONG gxGdscr = 0;
     ULONG falIntf = 0, falNextIntf = 0, gmuGen7 = 0;
 
@@ -1046,6 +1057,16 @@ NTSTATUS DriverEntry(PDRIVER_OBJECT drv, PUNICODE_STRING path)
             LOG("mdss: HW_VERSION=%08X  mdp HW_VERSION=%08X", mdssHwVer, mdpHwVer);
             MmUnmapIoSpace(mdss, 0x2000);
         }
+        if (mdssHwVer != 0u) {
+            /* Read-only DISPCC snapshot (dispcc-sm8250.c: mdp_clk=+0x200C, mdss_gdsc=+0x3000). */
+            PUCHAR dispcc = Map(0x0AF00000ull, 0x4000);
+            if (dispcc) {
+                dispMdpCbcr = R(dispcc, 0x200C);
+                dispGdscr = R(dispcc, 0x3000);
+                LOG("dispcc: mdss_gdsc=%08X  mdp_cbcr=%08X", dispGdscr, dispMdpCbcr);
+                MmUnmapIoSpace(dispcc, 0x4000);
+            }
+        }
     }
 
     if (forceGxOn != 0) {
@@ -1154,7 +1175,7 @@ NTSTATUS DriverEntry(PDRIVER_OBJECT drv, PUNICODE_STRING path)
     KeReleaseMutex(&g_StatusMutex, FALSE);
 
     {
-        PIPAGPU_REG_ENTRY bootEntries[14];
+        PIPAGPU_REG_ENTRY bootEntries[16];
         bootEntries[0].Name  = L"CxGdscrBefore";  bootEntries[0].Value  = cxBefore;
         bootEntries[1].Name  = L"CxGdscrAfter";   bootEntries[1].Value  = cxAfter;
         bootEntries[2].Name  = L"CxHwCtrl";       bootEntries[2].Value  = cxHwCtrl;
@@ -1164,11 +1185,13 @@ NTSTATUS DriverEntry(PDRIVER_OBJECT drv, PUNICODE_STRING path)
         bootEntries[6].Name  = L"SmmuIdr0";       bootEntries[6].Value  = smmuIdr0;
         bootEntries[7].Name  = L"MdssHwVersion";  bootEntries[7].Value  = mdssHwVer;
         bootEntries[8].Name  = L"MdpHwVersion";   bootEntries[8].Value  = mdpHwVer;
-        bootEntries[9].Name  = L"GxGdscr";        bootEntries[9].Value  = gxGdscr;
-        bootEntries[10].Name = L"ForceGxOn";      bootEntries[10].Value = forceGxOn;
-        bootEntries[11].Name = L"FalIntf";        bootEntries[11].Value = falIntf;
-        bootEntries[12].Name = L"FalNextIntf";    bootEntries[12].Value = falNextIntf;
-        bootEntries[13].Name = L"GmuGeneral7";    bootEntries[13].Value = gmuGen7;
+        bootEntries[9].Name  = L"DispGdscr";      bootEntries[9].Value  = dispGdscr;
+        bootEntries[10].Name = L"DispMdpCbcr";    bootEntries[10].Value = dispMdpCbcr;
+        bootEntries[11].Name = L"GxGdscr";        bootEntries[11].Value = gxGdscr;
+        bootEntries[12].Name = L"ForceGxOn";      bootEntries[12].Value = forceGxOn;
+        bootEntries[13].Name = L"FalIntf";        bootEntries[13].Value = falIntf;
+        bootEntries[14].Name = L"FalNextIntf";    bootEntries[14].Value = falNextIntf;
+        bootEntries[15].Name = L"GmuGeneral7";    bootEntries[15].Value = gmuGen7;
         WriteStatusDwords(bootEntries, RTL_NUMBER_OF(bootEntries));
     }
 

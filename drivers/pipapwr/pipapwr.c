@@ -30,8 +30,8 @@ EVT_WDF_DEVICE_D0_ENTRY PwrD0Entry;
 EVT_WDF_DEVICE_D0_EXIT PwrD0Exit;
 EVT_WDF_DEVICE_RELEASE_HARDWARE PwrRelease;
 
-#define RING_SIZE   8192
-#define MAX_PKT     (4 + 1021)
+#define RING_SIZE   16384
+#define MAX_PKT     (4 + 1024)
 
 typedef struct _PKT { LIST_ENTRY le; ULONG len; UCHAR type; UCHAR data[1]; } PKT, *PPKT;
 
@@ -171,40 +171,66 @@ static VOID  SW(PUCHAR b, ULONG o, ULONG v) { WRITE_REGISTER_ULONG((volatile ULO
 static VOID SmmuMapPcie(VOID)
 {
     static const ULONG sids[] = { 0x1c01, 0x1c00 };
+    BOOLEAN mapped[2] = { FALSE, FALSE };
     PUCHAR b = MapPhys(SMMU_BASE, SMMU_SIZE);
-    ULONG idr0, idr1, nsmr, ncb, pg, cbOff, i, k, cb = 0xFFFFFFFF;
+    ULONG idr0, idr1, nsmr, ncb, pg, cbOff, gfsr, i, k, cb = 0xFFFFFFFF;
+    ULONG needMap = 0;
     if (!b) { LOG("smmu: map failed"); return; }
     idr0 = SR(b, 0x20); idr1 = SR(b, 0x24);
     nsmr = idr0 & 0xFF; ncb = idr1 & 0xFF; pg = (idr1 & 0x80000000u) ? 0x10000 : 0x1000;
     cbOff = pg * (1u << (((idr1 >> 28) & 7) + 1));
-    LOG("smmu: scr0=%08X idr0=%08X idr1=%08X nsmr=%u ncb=%u cb@+%X", SR(b, 0), idr0, idr1, nsmr, ncb, cbOff);
+    gfsr = SR(b, 0x48);
+    LOG("smmu: scr0=%08X idr0=%08X idr1=%08X nsmr=%u ncb=%u cb@+%X gfsr=%08X",
+        SR(b, 0), idr0, idr1, nsmr, ncb, cbOff, gfsr);
+    if (gfsr) {
+        LOG("smmu: global fault latched gfsr=%08X gfsynr0=%08X gfsynr1=%08X", gfsr, SR(b, 0x50), SR(b, 0x54));
+    }
     if (cbOff + ncb * pg > SMMU_SIZE || nsmr > 128) { LOG("smmu: unexpected layout, skip"); goto out; }
-    /* already mapped? reuse its context bank */
-    for (i = 0; i < nsmr; i++) {
-        ULONG smr = SR(b, 0x800 + 4 * i);
-        if ((smr & 0x80000000u) && (smr & 0x7FFF) == sids[0]) { LOG("smmu: sid %X already in smr%u s2cr=%08X", sids[0], i, SR(b, 0xC00 + 4 * i)); goto out; }
+    /* check each SID individually (respecting SMR mask) to avoid duplicate SMRs (SMCF) or partial maps */
+    for (k = 0; k < RTL_NUMBER_OF(sids); k++) {
+        for (i = 0; i < nsmr; i++) {
+            ULONG smr = SR(b, 0x800 + 4 * i);
+            ULONG mask, id, s2cr;
+            if (!(smr & 0x80000000u)) continue;
+            mask = (smr >> 16) & 0x7FFFu;
+            id = smr & 0x7FFFu;
+            if ((sids[k] & ~mask) == (id & ~mask)) {
+                s2cr = SR(b, 0xC00 + 4 * i);
+                mapped[k] = TRUE;
+                if (cb == 0xFFFFFFFF && ((s2cr >> 16) & 3u) == 0u) cb = s2cr & 0xFFu;
+                LOG("smmu: sid %X already in smr%u=%08X s2cr=%08X", sids[k], i, smr, s2cr);
+                break;
+            }
+        }
+        if (!mapped[k]) needMap++;
     }
-    /* free context bank: CBAR == 0 (S2_TRANS, VMID 0, never configured) and not referenced by any S2CR */
-    for (i = 0; i < ncb && cb == 0xFFFFFFFF; i++) {
-        BOOLEAN used = FALSE;
-        if (SR(b, pg + 4 * i) != 0) continue;
-        for (k = 0; k < nsmr; k++)
-            if ((SR(b, 0x800 + 4 * k) & 0x80000000u) && ((SR(b, 0xC00 + 4 * k) >> 16) & 3) == 0 && (SR(b, 0xC00 + 4 * k) & 0xFF) == i) used = TRUE;
-        if (!used) cb = i;
+    if (needMap == 0) goto out;
+    /* free context bank if we don't already have one to share: CBAR == 0 and not referenced by any S2CR */
+    if (cb == 0xFFFFFFFF) {
+        for (i = 0; i < ncb && cb == 0xFFFFFFFF; i++) {
+            BOOLEAN used = FALSE;
+            if (SR(b, pg + 4 * i) != 0) continue;
+            for (k = 0; k < nsmr; k++)
+                if ((SR(b, 0x800 + 4 * k) & 0x80000000u) && ((SR(b, 0xC00 + 4 * k) >> 16) & 3) == 0 && (SR(b, 0xC00 + 4 * k) & 0xFF) == i) used = TRUE;
+            if (!used) cb = i;
+        }
+        if (cb == 0xFFFFFFFF) { LOG("smmu: no free context bank"); goto out; }
+        {
+            PUCHAR c = b + cbOff + cb * pg;
+            ULONG fsr = SR(c, 0x58);
+            LOG("smmu: using cb%u (cbar=%08X sctlr=%08X fsr=%08X)", cb, SR(b, pg + 4 * cb), SR(c, 0), fsr);
+            SW(b, pg + 4 * cb, 0x0001F000);            /* CBAR: S1_TRANS_S2_BYPASS, VMID 0 (same as CB0-5) */
+            SW(b, pg + 0x800 + 4 * cb, 1);             /* CBA2R: VA64 */
+            SW(c, 0x20, 0); SW(c, 0x24, 0); SW(c, 0x28, 0); SW(c, 0x2C, 0);   /* TTBR0/1 */
+            SW(c, 0x30, 0); SW(c, 0x38, 0); SW(c, 0x3C, 0);                    /* TCR, MAIR0/1 */
+            if (fsr) SW(c, 0x58, fsr);                 /* clear any stale CB fault status */
+            SW(c, 0x00, 0xE0);                         /* SCTLR: CFRE|CFIE|CFCFG, M=0 */
+            KeMemoryBarrier();
+            LOG("smmu: cb%u cbar=%08X cba2r=%08X sctlr=%08X", cb, SR(b, pg + 4 * cb), SR(b, pg + 0x800 + 4 * cb), SR(c, 0));
+        }
     }
-    if (cb == 0xFFFFFFFF) { LOG("smmu: no free context bank"); goto out; }
-    {
-        PUCHAR c = b + cbOff + cb * pg;
-        LOG("smmu: using cb%u (cbar=%08X sctlr=%08X)", cb, SR(b, pg + 4 * cb), SR(c, 0));
-        SW(b, pg + 4 * cb, 0x0001F000);            /* CBAR: S1_TRANS_S2_BYPASS, VMID 0 (same as CB0-5) */
-        SW(b, pg + 0x800 + 4 * cb, 1);             /* CBA2R: VA64 */
-        SW(c, 0x20, 0); SW(c, 0x24, 0); SW(c, 0x28, 0); SW(c, 0x2C, 0);   /* TTBR0/1 */
-        SW(c, 0x30, 0); SW(c, 0x38, 0); SW(c, 0x3C, 0);                    /* TCR, MAIR0/1 */
-        SW(c, 0x00, 0xE0);                         /* SCTLR: CFRE|CFIE|CFCFG, M=0 */
-        KeMemoryBarrier();
-        LOG("smmu: cb%u cbar=%08X cba2r=%08X sctlr=%08X", cb, SR(b, pg + 4 * cb), SR(b, pg + 0x800 + 4 * cb), SR(c, 0));
-    }
-    for (k = 0; k < sizeof(sids) / sizeof(sids[0]); k++) {
+    for (k = 0; k < RTL_NUMBER_OF(sids); k++) {
+        if (mapped[k]) continue;
         for (i = 0; i < nsmr; i++) if (!(SR(b, 0x800 + 4 * i) & 0x80000000u)) break;
         if (i == nsmr) { LOG("smmu: no free smr"); break; }
         SW(b, 0x800 + 4 * i, 0x80000000u | sids[k]);   /* SMR: valid, mask 0 */
@@ -269,6 +295,8 @@ static VOID SpmiProbe(VOID)
     if (SpmiRead(2, 0x4009, b, 2) == 0) LOG("spmi: battery ~%u%%", (ULONG)(((b[0] < b[1] ? b[0] : b[1]) - 1) * 98 / 253 + 1));
     if (SpmiRead(2, 0x41A0, b, 2) == 0) LOG("spmi: vbat %u mV", (ULONG)(((ULONGLONG)(b[1] << 8 | b[0]) * 122070) / 1000000));
     if (SpmiRead(2, 0x41A2, b, 2) == 0) LOG("spmi: ibat %ld mA (neg = charging)", (LONG)(((LONGLONG)(SHORT)(b[1] << 8 | b[0]) * 488281) / 1000000));
+    MmUnmapIoSpace(g_spmiCore, SPMI_CORE_SZ); g_spmiCore = NULL;
+    MmUnmapIoSpace(g_spmiObs, SPMI_OBS_SZ);   g_spmiObs = NULL;
 }
 
 /* ---------------- GPU power probe (opt-in: \SystemRoot\pipa_gpuprobe.flag) ---------------- */
@@ -359,7 +387,7 @@ static VOID UartSetup(PUCHAR se, ULONG div)
     W(SE_GENI_S_CMD0, 1u << 27);
 }
 
-static VOID UartTx(PUCHAR se, const UCHAR *b, ULONG n)
+static VOID UartTxTimed(PUCHAR se, const UCHAR *b, ULONG n, ULONG fifoLoops, ULONG doneLoops)
 {
     ULONG i, w, t;
     W(SE_GENI_M_IRQ_CLEAR, 0xFFFFFFFF);
@@ -367,23 +395,33 @@ static VOID UartTx(PUCHAR se, const UCHAR *b, ULONG n)
     W(SE_GENI_M_CMD0, 1u << 27);
     for (i = 0; i < n; i += 4) {
         w = 0; for (t = 0; t < 4 && i + t < n; t++) w |= (ULONG)b[i + t] << (8 * t);
-        for (t = 0; t < 20000 && (R(SE_GENI_TX_FIFO_STATUS) & 0x0FFFFFFF) >= 14; t++) KeStallExecutionProcessor(50);
+        for (t = 0; t < fifoLoops && (R(SE_GENI_TX_FIFO_STATUS) & 0x0FFFFFFF) >= 14; t++) KeStallExecutionProcessor(50);
+        if ((R(SE_GENI_TX_FIFO_STATUS) & 0x0FFFFFFF) >= 14) break;
         W(SE_GENI_TX_FIFOn, w);
     }
-    for (t = 0; t < 20000 && !(R(SE_GENI_M_IRQ_STATUS) & 1u); t++) KeStallExecutionProcessor(100);
+    for (t = 0; t < doneLoops && !(R(SE_GENI_M_IRQ_STATUS) & 1u); t++) KeStallExecutionProcessor(50);
     if (g_verbose) LOG("tx %lu bytes m_irq=%08X status=%08X ios=%08X", n, R(SE_GENI_M_IRQ_STATUS), R(SE_GENI_STATUS), R(SE_GENI_IOS));
-    if (!(R(SE_GENI_M_IRQ_STATUS) & 1u)) { W(SE_GENI_M_CMD_CTRL_REG, 1u << 2); KeStallExecutionProcessor(1000); }
+    if (!(R(SE_GENI_M_IRQ_STATUS) & 1u)) {
+        W(SE_GENI_M_CMD_CTRL_REG, 1u << 2);
+        for (t = 0; t < 40 && (R(SE_GENI_STATUS) & 1u); t++) KeStallExecutionProcessor(10);
+    }
     W(SE_GENI_M_IRQ_CLEAR, 0xFFFFFFFF);
+}
+
+static VOID UartTx(PUCHAR se, const UCHAR *b, ULONG n)
+{
+    /* Cap spin waits (20 ms FIFO, 150 ms M_CMD_DONE) so a stalled controller never triggers DPC watchdog */
+    UartTxTimed(se, b, n, 400, 3000);
 }
 
 
 /* IBS bytes (FD/FC) must go out even while the sleeping controller holds our CTS off: send them
-   with CTS ignored. A blocked TX here used to spin under the TX spinlock until the controller woke. */
+   with CTS ignored and a tight 5 ms cap (1 byte takes ~3 us at 3 Mbaud, ~87 us at 115200). */
 static VOID UartTxIbs(PUCHAR se, UCHAR b)
 {
     ULONG cfg = R(SE_UART_TX_TRANS_CFG);
     W(SE_UART_TX_TRANS_CFG, cfg | (1u << 1));
-    UartTx(se, &b, 1);
+    UartTxTimed(se, &b, 1, 100, 100);
     W(SE_UART_TX_TRANS_CFG, cfg);
 }
 
@@ -429,7 +467,7 @@ static LONG ReadEvent(PUCHAR se, UCHAR *evt, UCHAR *p, ULONG cap, ULONG ms)
     UCHAR t = 0, len, i;
     do {
         if (!RxByte(se, &t, ms)) return -1;
-        if (t == 0xFD) { static const UCHAR ack = 0xFC; UartTx(se, &ack, 1); }   /* IBS wake-ind -> ack */
+        if (t == 0xFD) { UartTxIbs(se, 0xFC); }   /* IBS wake-ind -> ack (ignore CTS) */
     } while (t != 0x04);
     if (!RxByte(se, evt, ms) || !RxByte(se, &len, ms)) return -1;
     for (i = 0; i < len; i++) { UCHAR c; if (!RxByte(se, &c, ms)) return -1; if (i < cap) p[i] = c; }
@@ -774,6 +812,29 @@ static VOID Deliver(PFDO_CTX c, UCHAR type, const UCHAR *data, ULONG len)
     if (p) ExFreePool(p);
 }
 
+static VOID FlushParkedPackets(PFDO_CTX c)
+{
+    LIST_ENTRY freeList;
+    PLIST_ENTRY e;
+    InitializeListHead(&freeList);
+    WdfSpinLockAcquire(c->pktLock);
+    while (!IsListEmpty(&c->evtList)) {
+        e = RemoveHeadList(&c->evtList);
+        InsertTailList(&freeList, e);
+    }
+    while (!IsListEmpty(&c->aclList)) {
+        e = RemoveHeadList(&c->aclList);
+        InsertTailList(&freeList, e);
+    }
+    c->evtCount = 0;
+    c->aclCount = 0;
+    WdfSpinLockRelease(c->pktLock);
+    while (!IsListEmpty(&freeList)) {
+        PPKT p = CONTAINING_RECORD(RemoveHeadList(&freeList), PKT, le);
+        ExFreePool(p);
+    }
+}
+
 static VOID ParseByte(PFDO_CTX c, UCHAR b)
 {
     if (c->pkn == 0) {
@@ -782,7 +843,11 @@ static VOID ParseByte(PFDO_CTX c, UCHAR b)
         if (b == 0xFD) {   /* answer at once from the DPC (a work item added visible input lag) */
             static const UCHAR ack = 0xFC;
             c->ibsWakeInd++;
-            WdfSpinLockAcquire(c->txLock); UartTxIbs(c->se, ack); c->ibsAwake = TRUE; WdfSpinLockRelease(c->txLock);
+            WdfSpinLockAcquire(c->txLock);
+            if (c->se && c->ready && !c->suspended) UartTxIbs(c->se, ack);
+            c->ibsAwake = TRUE;
+            WdfSpinLockRelease(c->txLock);
+            KeSetEvent(&c->wakeAck, 0, FALSE);
             return;
         }
         if (b == 0xFC) { c->ibsAwake = TRUE; KeSetEvent(&c->wakeAck, 0, FALSE); return; }
@@ -790,7 +855,9 @@ static VOID ParseByte(PFDO_CTX c, UCHAR b)
             c->ibsAwake = FALSE; c->ibsSleepInd++;
             if (c->keepControllerAwake) {   /* wake it straight back up (sleep/wake round trips lag HID input) */
                 static const UCHAR wake = 0xFD;
-                WdfSpinLockAcquire(c->txLock); UartTxIbs(c->se, wake); WdfSpinLockRelease(c->txLock);
+                WdfSpinLockAcquire(c->txLock);
+                if (c->se && c->ready && !c->suspended) UartTxIbs(c->se, wake);
+                WdfSpinLockRelease(c->txLock);
             }
             return;
         }
@@ -838,24 +905,29 @@ EVT_WDF_TIMER RxPoll;
 VOID RxPoll(WDFTIMER t)
 {
     PFDO_CTX c = FdoCtx((WDFDEVICE)WdfTimerGetParentObject(t));
+    ULONG sIrq = 0, rxFifo = 0, ios = 0;
+    BOOLEAN haveRegs = FALSE;
     if (!c->ready || c->suspended || !c->se) return;
     WdfInterruptAcquireLock(c->irq);
     if (c->se && c->ready && !c->suspended) {
         PUCHAR se = c->se;
         DrainFifo(c);
         W(SE_GENI_S_IRQ_CLEAR, R(SE_GENI_S_IRQ_STATUS) & RXBITS);
+        if (c->verboseStats && ((c->polls + 1) % 40 == 0)) {
+            sIrq = R(SE_GENI_S_IRQ_STATUS);
+            rxFifo = R(SE_GENI_RX_FIFO_STATUS);
+            ios = R(SE_GENI_IOS);
+            haveRegs = TRUE;
+        }
     }
     WdfInterruptReleaseLock(c->irq);
     if (!c->ready || c->suspended || !c->se) return;
     ProcessRing(c, c->irq);
     c->polls++;
-    if (c->verboseStats && (c->polls % 40 == 0)) {    /* every ~2 s when VerboseStats=1: RX/TX/IBS counters */
-        PUCHAR se = c->se;
-        if (se) {
-            LOG("bthx: t=%lus isr %lu evt %lu acl %lu(parked %lu/%lu) tx %lu ibs wake %lu sleep %lu wto %lu drop %lu | s=%08X rxfifo=%08X ios=%08X",
-                c->polls / 20, c->isrCount, c->cntEvt, c->cntAcl, c->aclCount, c->evtCount, c->cntTx, c->ibsWakeInd, c->ibsSleepInd,
-                c->ibsWakeTimeout, c->rdrop, R(SE_GENI_S_IRQ_STATUS), R(SE_GENI_RX_FIFO_STATUS), R(SE_GENI_IOS));
-        }
+    if (haveRegs) {    /* every ~2 s when VerboseStats=1: RX/TX/IBS counters */
+        LOG("bthx: t=%lus isr %lu evt %lu acl %lu(parked %lu/%lu) tx %lu ibs wake %lu sleep %lu wto %lu drop %lu | s=%08X rxfifo=%08X ios=%08X",
+            c->polls / 20, c->isrCount, c->cntEvt, c->cntAcl, c->aclCount, c->evtCount, c->cntTx, c->ibsWakeInd, c->ibsSleepInd,
+            c->ibsWakeTimeout, c->rdrop, sIrq, rxFifo, ios);
     }
 }
 
@@ -865,7 +937,7 @@ static NTSTATUS WriteHci(PFDO_CTX c, WDFREQUEST req, size_t inLen)
     st = WdfRequestRetrieveInputBuffer(req, sizeof(BTHX_HCI_READ_WRITE_CONTEXT), (PVOID *)&h, &len);
     if (!NT_SUCCESS(st)) return st;
     UNREFERENCED_PARAMETER(inLen);
-    if (h->DataLen > MAX_PKT || FIELD_OFFSET(BTHX_HCI_READ_WRITE_CONTEXT, Data) + h->DataLen > len) return STATUS_INVALID_PARAMETER;
+    if (h->DataLen == 0 || h->DataLen > MAX_PKT || FIELD_OFFSET(BTHX_HCI_READ_WRITE_CONTEXT, Data) + h->DataLen > len) return STATUS_INVALID_PARAMETER;
     if (h->Type != HciPacketCommand && h->Type != HciPacketAclData) return STATUS_INVALID_PARAMETER;
     if (!c->ready || c->suspended || !c->se) return STATUS_DEVICE_NOT_READY;
     buf = (UCHAR *)ExAllocatePool2(POOL_FLAG_NON_PAGED, 1 + h->DataLen, 'xTtB');
@@ -1052,6 +1124,124 @@ static VOID LoadTunables(PFDO_CTX c)
         (ULONG)c->verboseStats, (ULONG)c->keepControllerAwake, (ULONG)c->leaveNvmDeepSleep, (ULONG)c->disableBatteryChild);
 }
 
+static BOOLEAN IsValidBdAddr(const UCHAR b[6])
+{
+    BOOLEAN allZero = TRUE, allFf = TRUE;
+    ULONG i;
+    for (i = 0; i < 6; i++) {
+        if (b[i] != 0x00) allZero = FALSE;
+        if (b[i] != 0xFF) allFf = FALSE;
+    }
+    return (!allZero && !allFf) ? TRUE : FALSE;
+}
+
+static LONG HexNib(UCHAR ch)
+{
+    if (ch >= '0' && ch <= '9') return (LONG)(ch - '0');
+    if (ch >= 'a' && ch <= 'f') return (LONG)(ch - 'a' + 10);
+    if (ch >= 'A' && ch <= 'F') return (LONG)(ch - 'A' + 10);
+    return -1;
+}
+
+/*
+ * Load factory BD_ADDR from \SystemRoot\System32\drivers\bt_nv.bin.
+ * Supported formats (all validated non-zero / non-FF, stored little-endian in out[0..5]):
+ *   1. Qualcomm Android persist/bluetooth/.bt_nv.bin TLV format:
+ *      entries of [tag(1), present(1), len(1), value(len)], tag 0x01 = NV_BD_ADDR_I (len 6, LE)
+ *   2. Raw 6-byte binary file (exact 6 bytes, LE as used by HCI EDL_WRITE_BD_ADDR)
+ *   3. ASCII text ("AA:BB:CC:DD:EE:FF", "AA-BB-CC-DD-EE-FF", or "AABBCCDDEEFF", MSB-first)
+ */
+static BOOLEAN LoadBdAddrFromFile(PCWSTR path, UCHAR out[6])
+{
+    UNICODE_STRING us;
+    OBJECT_ATTRIBUTES oa;
+    IO_STATUS_BLOCK io;
+    HANDLE h = NULL;
+    FILE_STANDARD_INFORMATION fsi;
+    UCHAR buf[256];
+    ULONG len = 0, i;
+    NTSTATUS st;
+
+    RtlInitUnicodeString(&us, path);
+    InitializeObjectAttributes(&oa, &us, OBJ_KERNEL_HANDLE | OBJ_CASE_INSENSITIVE, NULL, NULL);
+    st = ZwCreateFile(&h, GENERIC_READ | SYNCHRONIZE, &oa, &io, NULL, FILE_ATTRIBUTE_NORMAL,
+                      FILE_SHARE_READ, FILE_OPEN,
+                      FILE_SYNCHRONOUS_IO_NONALERT | FILE_NON_DIRECTORY_FILE, NULL, 0);
+    if (!NT_SUCCESS(st)) return FALSE;
+
+    st = ZwQueryInformationFile(h, &io, &fsi, sizeof(fsi), FileStandardInformation);
+    if (!NT_SUCCESS(st) || fsi.EndOfFile.QuadPart < 6 || fsi.EndOfFile.QuadPart > (LONGLONG)sizeof(buf)) {
+        ZwClose(h);
+        return FALSE;
+    }
+    len = fsi.EndOfFile.LowPart;
+    RtlZeroMemory(buf, sizeof(buf));
+    st = ZwReadFile(h, NULL, NULL, NULL, &io, buf, len, NULL, NULL);
+    ZwClose(h);
+    if (!NT_SUCCESS(st) || io.Information < 6) return FALSE;
+    len = (ULONG)io.Information;
+
+    /* Format 1: Qualcomm bt_nv.bin TLV (tag=0x01 NV_BD_ADDR_I, present=0x01, len=0x06) */
+    for (i = 0; i + 3 <= len; ) {
+        UCHAR tag = buf[i];
+        UCHAR present = buf[i + 1];
+        UCHAR tlen = buf[i + 2];
+        if (tlen == 0 || i + 3u + tlen > len) break;
+        if (tag == 0x01 && present == 0x01 && tlen == 6) {
+            UCHAR cand[6];
+            RtlCopyMemory(cand, buf + i + 3, 6);
+            if (IsValidBdAddr(cand)) {
+                RtlCopyMemory(out, cand, 6);
+                return TRUE;
+            }
+        }
+        i += 3u + tlen;
+    }
+
+    /* Format 2: exact 6-byte raw binary (LE) */
+    if (len == 6 && IsValidBdAddr(buf)) {
+        RtlCopyMemory(out, buf, 6);
+        return TRUE;
+    }
+
+    /* Format 3: ASCII hex (e.g. AA:BB:CC:DD:EE:FF or AABBCCDDEEFF, MSB-first -> LE) */
+    {
+        UCHAR hex[12];
+        ULONG nh = 0;
+        BOOLEAN bad = FALSE;
+        for (i = 0; i < len && !bad; i++) {
+            LONG v = HexNib(buf[i]);
+            if (v >= 0) {
+                if (nh < 12) hex[nh++] = (UCHAR)v;
+                else bad = TRUE;
+            } else if (buf[i] != ':' && buf[i] != '-' && buf[i] != ' ' &&
+                       buf[i] != '\t' && buf[i] != '\r' && buf[i] != '\n') {
+                bad = TRUE;
+            }
+        }
+        if (!bad && nh == 12) {
+            UCHAR cand[6];
+            for (i = 0; i < 6; i++) {
+                cand[5 - i] = (UCHAR)((hex[2 * i] << 4) | hex[2 * i + 1]);
+            }
+            if (IsValidBdAddr(cand)) {
+                RtlCopyMemory(out, cand, 6);
+                return TRUE;
+            }
+        }
+    }
+
+    LOG("bt: %ws present (%lu bytes) but no valid BD_ADDR found", path, len);
+    return FALSE;
+}
+
+static VOID UnpackBdAddr(ULONG lo, ULONG hi, UCHAR out[6])
+{
+    out[0] = (UCHAR)lo;         out[1] = (UCHAR)(lo >> 8);
+    out[2] = (UCHAR)(lo >> 16); out[3] = (UCHAR)(lo >> 24);
+    out[4] = (UCHAR)hi;         out[5] = (UCHAR)(hi >> 8);
+}
+
 static VOID GenerateBdAddr(PFDO_CTX c, ULONG *lo, ULONG *hi)
 {
     LARGE_INTEGER t;
@@ -1069,52 +1259,68 @@ static VOID GetBdAddr(PFDO_CTX c)
     WDFKEY k;
     UNICODE_STRING n, n2;
     ULONG lo = 0, hi = 0;
-    BOOLEAN have = FALSE;
-    BOOLEAN generated = FALSE;
+    UCHAR cand[6];
+    PCSTR src = NULL;
 
     RtlInitUnicodeString(&n, L"BdAddrLo");
     RtlInitUnicodeString(&n2, L"BdAddrHi");
 
-    /* Service Parameters override takes precedence if both BdAddrLo and BdAddrHi are configured */
+    /* 1. Service Parameters registry override takes top precedence */
     if (NT_SUCCESS(WdfDriverOpenParametersRegistryKey(WdfDeviceGetDriver(c->dev), KEY_READ, WDF_NO_OBJECT_ATTRIBUTES, &k))) {
         if (NT_SUCCESS(WdfRegistryQueryULong(k, &n, &lo)) && NT_SUCCESS(WdfRegistryQueryULong(k, &n2, &hi))) {
-            have = TRUE;
+            UnpackBdAddr(lo, hi, cand);
+            if (IsValidBdAddr(cand)) {
+                RtlCopyMemory(c->bdaddr, cand, 6);
+                src = "service registry";
+            }
         }
         WdfRegistryClose(k);
     }
 
-    if (!have) {
+    /* 2. Staged factory NV file (\SystemRoot\System32\drivers\bt_nv.bin from Android persist) */
+    if (!src && LoadBdAddrFromFile(L"\\SystemRoot\\System32\\drivers\\bt_nv.bin", cand)) {
+        RtlCopyMemory(c->bdaddr, cand, 6);
+        src = "bt_nv.bin";
+    }
+
+    /* 3. Device hardware key (previously stored or generated persistent address) */
+    if (!src) {
         if (NT_SUCCESS(WdfDeviceOpenRegistryKey(c->dev, PLUGPLAY_REGKEY_DEVICE, KEY_READ | KEY_WRITE, WDF_NO_OBJECT_ATTRIBUTES, &k))) {
             if (NT_SUCCESS(WdfRegistryQueryULong(k, &n, &lo)) && NT_SUCCESS(WdfRegistryQueryULong(k, &n2, &hi))) {
-                have = TRUE;
-            } else {   /* first boot: make one up and keep it (Xiaomi-style OUI-less, but stable per install) */
+                UnpackBdAddr(lo, hi, cand);
+                if (IsValidBdAddr(cand)) {
+                    RtlCopyMemory(c->bdaddr, cand, 6);
+                    src = "device registry";
+                }
+            }
+            if (!src) {   /* first boot: make one up and keep it (stable per install) */
                 GenerateBdAddr(c, &lo, &hi);
+                UnpackBdAddr(lo, hi, c->bdaddr);
                 (VOID)WdfRegistryAssignULong(k, &n, lo);
                 (VOID)WdfRegistryAssignULong(k, &n2, hi);
-                generated = TRUE;
+                src = "generated (persisted)";
             }
             WdfRegistryClose(k);
         } else if (NT_SUCCESS(WdfDeviceOpenRegistryKey(c->dev, PLUGPLAY_REGKEY_DEVICE, KEY_READ, WDF_NO_OBJECT_ATTRIBUTES, &k))) {
             if (NT_SUCCESS(WdfRegistryQueryULong(k, &n, &lo)) && NT_SUCCESS(WdfRegistryQueryULong(k, &n2, &hi))) {
-                have = TRUE;
+                UnpackBdAddr(lo, hi, cand);
+                if (IsValidBdAddr(cand)) {
+                    RtlCopyMemory(c->bdaddr, cand, 6);
+                    src = "device registry";
+                }
             }
             WdfRegistryClose(k);
         }
     }
 
-    if (!have && !generated) {
+    if (!src) {
         GenerateBdAddr(c, &lo, &hi);
+        UnpackBdAddr(lo, hi, c->bdaddr);
+        src = "generated (ephemeral)";
     }
 
-    c->bdaddr[0] = (UCHAR)lo; c->bdaddr[1] = (UCHAR)(lo >> 8); c->bdaddr[2] = (UCHAR)(lo >> 16);
-    c->bdaddr[3] = (UCHAR)(lo >> 24); c->bdaddr[4] = (UCHAR)hi; c->bdaddr[5] = (UCHAR)(hi >> 8);
-    if (have) {
-        LOG("bt: using configured bd_addr %02X:%02X:%02X:%02X:%02X:%02X",
-            c->bdaddr[5], c->bdaddr[4], c->bdaddr[3], c->bdaddr[2], c->bdaddr[1], c->bdaddr[0]);
-    } else {
-        LOG("bt: generated bd_addr %02X:%02X:%02X:%02X:%02X:%02X",
-            c->bdaddr[5], c->bdaddr[4], c->bdaddr[3], c->bdaddr[2], c->bdaddr[1], c->bdaddr[0]);
-    }
+    LOG("bt: using %s bd_addr %02X:%02X:%02X:%02X:%02X:%02X", src,
+        c->bdaddr[5], c->bdaddr[4], c->bdaddr[3], c->bdaddr[2], c->bdaddr[1], c->bdaddr[0]);
 }
 
 static KSTART_ROUTINE BtThread;
@@ -1147,6 +1353,7 @@ static VOID BtThread(PVOID ctx)
         WdfInterruptAcquireLock(c->irq);
         c->rhead = 0; c->rtail = 0;
         WdfInterruptReleaseLock(c->irq);
+        if (isResume) FlushParkedPackets(c);
         c->ibsAwake = TRUE;
 
         /* BT_EN low->high so the QCA6390 BT core boots fresh, then talk to it */
@@ -1307,8 +1514,23 @@ NTSTATUS PwrD0Entry(WDFDEVICE dev, WDF_POWER_DEVICE_STATE prev)
     if (c->started) {
         PUCHAR g = MapPhys(GCC_VOTE_PAGE, 0x1000);
         PUCHAR se = c->se;
+        PUCHAR wlanGpio;
         ULONG fw = 0xFFFFFFFFu, hciSt = 0xFFFFu;
         BOOLEAN alive = FALSE;
+
+        /* Re-verify APPS SMMU PCIe0 SIDs (0x1c00/0x1c01) in case SMMU lost state across deep sleep */
+        SmmuMapPcie();
+        /* Verify WLAN_EN (GPIO 20) stayed high across sleep; only assert if it dropped low */
+        wlanGpio = Map(20);
+        if (wlanGpio) {
+            ULONG io = READ_REGISTER_ULONG((volatile ULONG *)(wlanGpio + 4));
+            MmUnmapIoSpace(wlanGpio, 0x1000);
+            if (!(io & 2u)) {
+                LOG("resume: WLAN_EN (gpio20) was low (io=%08X) - re-asserting", io);
+                SetOut(20, 1);
+                MsSleep(20);
+            }
+        }
 
         if (g) {
             WRITE_REGISTER_ULONG((volatile ULONG *)(g + 0x8),
@@ -1402,9 +1624,9 @@ NTSTATUS PwrD0Entry(WDFDEVICE dev, WDF_POWER_DEVICE_STATE prev)
     }
     for (i = 16; i <= 19; i++) SetFunc(i, 1 /* qup6 */, PULL_UP, 1 /* 4 mA */);
     SetOut(21, 1);                         /* BT_EN */
-    KeStallExecutionProcessor(20000);
+    MsSleep(20);
     SetOut(20, 1);                         /* WLAN_EN */
-    KeStallExecutionProcessor(20000);
+    MsSleep(20);
     Show("wlan_en", 20); Show("bt_en", 21);
     StartBtWorker(c, "initial");
     return STATUS_SUCCESS;
@@ -1459,12 +1681,15 @@ NTSTATUS PwrRelease(WDFDEVICE dev, WDFCMRESLIST xlat)
 
     WdfSpinLockAcquire(c->txLock);
     c->ready = FALSE;
+    WdfInterruptAcquireLock(c->irq);
     oldSe = c->se;
     oldMask = c->seMask;
     c->se = NULL;
     c->seMask = NULL;
+    WdfInterruptReleaseLock(c->irq);
     WdfSpinLockRelease(c->txLock);
 
+    FlushParkedPackets(c);
     if (oldSe) MmUnmapIoSpace(oldSe, 0x4000);
     if (oldMask && oldMask != oldSe) MmUnmapIoSpace(oldMask, 0x4000);
     LOG("release hardware done");

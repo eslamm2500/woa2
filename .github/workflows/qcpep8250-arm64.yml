@@ -5,10 +5,12 @@ on:
   push:
     paths:
       - 'drivers/**'
+      - 'tools/**'
       - '.github/workflows/qcpep8250-arm64.yml'
   pull_request:
     paths:
       - 'drivers/**'
+      - 'tools/**'
       - '.github/workflows/qcpep8250-arm64.yml'
 
 permissions:
@@ -101,13 +103,14 @@ jobs:
             Select-String -Path $targetsFile -Pattern 'InfVerif' -Context 2,4 | Select-Object -First 3
           }
 
-      - name: Build all 10 ARM64 drivers
+      - name: Build all 11 ARM64 drivers
         shell: pwsh
         run: |
           $targets = @(
             'drivers\qualcommpep\QualcommPEP\QcPep8250.sln',
             'drivers\ktz8866\ktz8866.vcxproj',
             'drivers\nt36532spi\nt36532spi.vcxproj',
+            'drivers\pipahall\pipahall.vcxproj',
             'drivers\pipapwr\pipapwr.vcxproj',
             'drivers\pipabt\pipabt.vcxproj',
             'drivers\pipausbc\pipausbc.vcxproj',
@@ -119,6 +122,20 @@ jobs:
           foreach ($proj in $targets) {
             Write-Host "=== Building $proj (Release|ARM64, TargetPlatform=$env:WDK_VER) ==="
             msbuild $proj /m /p:Configuration=Release /p:Platform=ARM64 /p:WindowsTargetPlatformVersion=$env:WDK_VER /p:SignMode=Off /v:minimal
+            if ($LASTEXITCODE -ne 0) { throw "MSBuild failed for ${proj}: $LASTEXITCODE" }
+          }
+
+      - name: Build ARM64 user-mode tools
+        shell: pwsh
+        run: |
+          $toolTargets = @(
+            'tools\pipa-brightness\pipa-brightness.vcxproj',
+            'tools\pipa-audio-sync\pipa_audio_sync.vcxproj',
+            'tools\pipa-control\pipa-control.vcxproj'
+          )
+          foreach ($proj in $toolTargets) {
+            Write-Host "=== Building $proj (Release|ARM64, TargetPlatform=$env:WDK_VER) ==="
+            msbuild $proj /m /p:Configuration=Release /p:Platform=ARM64 /p:WindowsTargetPlatformVersion=$env:WDK_VER /v:minimal
             if ($LASTEXITCODE -ne 0) { throw "MSBuild failed for ${proj}: $LASTEXITCODE" }
           }
 
@@ -155,6 +172,7 @@ jobs:
             @{ Name = 'qcpep8250';  Root = 'drivers\qualcommpep\QualcommPEP\ARM64'; Sys = 'qcpep.sys';      Inf = 'qcpep8250.inf';  Cat = 'qcpep.cat' },
             @{ Name = 'ktz8866';    Root = 'drivers\ktz8866';                       Sys = 'ktz8866.sys';    Inf = 'ktz8866.inf';    Cat = 'ktz8866.cat' },
             @{ Name = 'nt36532spi'; Root = 'drivers\nt36532spi';                    Sys = 'nt36532spi.sys'; Inf = 'nt36532spi.inf'; Cat = 'nt36532spi.cat' },
+            @{ Name = 'pipahall';   Root = 'drivers\pipahall';                      Sys = 'pipahall.sys';   Inf = 'pipahall.inf';   Cat = 'pipahall.cat' },
             @{ Name = 'pipapwr';    Root = 'drivers\pipapwr';                       Sys = 'pipapwr.sys';    Inf = 'pipapwr.inf';    Cat = 'pipapwr.cat' },
             @{ Name = 'pipabt';     Root = 'drivers\pipabt';                        Sys = 'pipabt.sys';     Inf = 'pipabt.inf';     Cat = 'pipabt.cat' },
             @{ Name = 'pipausbc';   Root = 'drivers\pipausbc';                      Sys = 'pipausbc.sys';   Inf = 'pipausbc.inf';   Cat = 'pipausbc.cat' },
@@ -223,6 +241,33 @@ jobs:
           if ($LASTEXITCODE -ne 0) { throw "signtool failed on ${pipagpuDst}: $LASTEXITCODE" }
           Write-Host '=== Staged pipagpu (boot-start sys) ==='
           Get-ChildItem $pipagpuDir | Format-Table Name,Length
+
+          # User-mode ARM64 helper tools
+          $tools = @(
+            @{ Name = 'pipa-brightness'; Root = 'tools\pipa-brightness'; Exe = 'pipa-brightness.exe'; Extras = @('pipa-brightness.ps1', 'README.md') },
+            @{ Name = 'pipa-audio-sync'; Root = 'tools\pipa-audio-sync'; Exe = 'pipa-audio-sync.exe'; Extras = @('install_pipa_audio_sync.ps1', 'README.md') },
+            @{ Name = 'pipa-control';    Root = 'tools\pipa-control';    Exe = 'pipa-control.exe';    Extras = @('install_pipa_control.ps1', 'README.md') }
+          )
+          foreach ($t in $tools) {
+            $toolDir = Join-Path $outRoot (Join-Path 'tools' $t.Name)
+            New-Item -ItemType Directory -Force $toolDir | Out-Null
+            $exeFound = Get-ChildItem $t.Root -Recurse -File -Filter $t.Exe -ErrorAction SilentlyContinue |
+              Where-Object { $_.FullName -match 'ARM64' -and $_.FullName -notmatch '\\obj\\' } |
+              Select-Object -First 1
+            if (-not $exeFound) { throw "Missing build output $($t.Exe) under $($t.Root)" }
+            $exeDst = Join-Path $toolDir $t.Exe
+            Copy-Item $exeFound.FullName $exeDst -Force
+            & $signtool.FullName sign /fd sha256 /f $certPfx /p $certPass $exeDst
+            if ($LASTEXITCODE -ne 0) { throw "signtool failed on ${exeDst}: $LASTEXITCODE" }
+            foreach ($extra in $t.Extras) {
+              $extraPath = Join-Path $t.Root $extra
+              if (Test-Path $extraPath) {
+                Copy-Item $extraPath (Join-Path $toolDir $extra) -Force
+              }
+            }
+            Write-Host "=== Staged tool $($t.Name) ==="
+            Get-ChildItem $toolDir | Format-Table Name,Length
+          }
 
           $artifactFiles = Get-ChildItem $outRoot -Recurse -File |
             Where-Object { $_.Name -notin @('MD5SUMS.txt', 'SHA256SUMS.txt') } |

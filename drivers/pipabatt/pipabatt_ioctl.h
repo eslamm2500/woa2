@@ -62,6 +62,56 @@ DEFINE_GUID(GUID_DEVINTERFACE_PIPA_BATT,
 #define IOCTL_PIPABATT_SET_LIMITS \
     CTL_CODE(FILE_DEVICE_UNKNOWN, 0x803, METHOD_BUFFERED, FILE_WRITE_ACCESS)
 
+/*
+ * IOCTL_PIPABATT_SET_CHARGE_LIMIT
+ *   Input:  PIPABATT_CHARGE_LIMIT_REQ (or single ULONG LimitPct: 0=disabled, 50..100=limit%).
+ *   Output: Optional PIPABATT_CHARGE_STATUS receiving active policy state.
+ */
+#define IOCTL_PIPABATT_SET_CHARGE_LIMIT \
+    CTL_CODE(FILE_DEVICE_UNKNOWN, 0x804, METHOD_BUFFERED, FILE_WRITE_ACCESS)
+
+/*
+ * IOCTL_PIPABATT_GET_STATUS
+ *   Output: PIPABATT_CHARGE_STATUS (active charge limit, policy state, SoC, temp, taper OCP).
+ */
+#define IOCTL_PIPABATT_GET_STATUS \
+    CTL_CODE(FILE_DEVICE_UNKNOWN, 0x805, METHOD_BUFFERED, FILE_ANY_ACCESS)
+
+#define PIPABATT_CHARGE_LIMIT_DISABLED      0u
+#define PIPABATT_CHARGE_LIMIT_MIN_PCT       50u
+#define PIPABATT_CHARGE_LIMIT_MAX_PCT       100u
+#define PIPABATT_CHARGE_LIMIT_HYST_PCT      3u
+
+/* Charging policy state values (PIPABATT_CHARGE_STATUS.PolicyState) */
+#define PIPABATT_POLICY_NORMAL              0u
+#define PIPABATT_POLICY_TAPER_SOC           1u  /* SoC >= 80% gentle taper */
+#define PIPABATT_POLICY_TAPER_TEMP          2u  /* Batt >= 42 C or Die >= 65 C thermal taper */
+#define PIPABATT_POLICY_LIMIT_HOLD          3u  /* Held/paused at ChargeLimitPct */
+#define PIPABATT_POLICY_SAFETY_CUTBACK      4u  /* Safety cutback (hot/OVP/fault) */
+
+/* Secondary charge-pump detection bitmask (i2c15 optional devices) */
+#define PIPABATT_SECPUMP_SMB1390_10         0x01u
+#define PIPABATT_SECPUMP_SMB1390_18         0x02u
+#define PIPABATT_SECPUMP_HL6111R_25         0x04u
+
+typedef struct _PIPABATT_CHARGE_LIMIT_REQ {
+    ULONG LimitPct;         /* 0 = disabled (100%), or 50..100 (e.g. 80) */
+    ULONG BypassMode;       /* 1 = hold/pause charging at limit, 0 = taper-only */
+} PIPABATT_CHARGE_LIMIT_REQ, *PPIPABATT_CHARGE_LIMIT_REQ;
+
+typedef struct _PIPABATT_CHARGE_STATUS {
+    ULONG StructSize;          /* sizeof(PIPABATT_CHARGE_STATUS) */
+    ULONG ChargeLimitPct;      /* 0 = disabled, or 50..100 */
+    ULONG BypassMode;          /* 1 = hold/pause at limit */
+    ULONG LimitActive;         /* 1 if currently holding/pausing due to ChargeLimitPct */
+    ULONG PolicyState;         /* PIPABATT_POLICY_* */
+    ULONG SocPct;              /* Live battery SoC (0..100, 0xFFFFFFFF if unknown) */
+    LONG  BattTempCx10;        /* Live battery temp (tenths of degC) */
+    ULONG PumpEnabled;         /* 1 if 2:1 charge pump CHG_EN is active */
+    ULONG SecondaryPumpMask;   /* PIPABATT_SECPUMP_* bitmask */
+    ULONG EffectiveBusOcpMa;   /* Active (possibly tapered) BUS OCP limit in mA */
+} PIPABATT_CHARGE_STATUS, *PPIPABATT_CHARGE_STATUS;
+
 typedef struct _PIPABATT_LIMITS {
     ULONG BatOvpMv;         /* 3500..5075 mV, 25 mV step (default 4550) */
     ULONG BatOvpAlarmMv;    /* 3500..5075 mV, 25 mV step (default 4525) */

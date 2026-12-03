@@ -167,6 +167,10 @@ def discover_driver_sources(
     wifi: bool = False,
     wifi_driver_dir: Optional[Path] = None,
     audio: bool = False,
+    hall: bool = False,
+    cdsp: bool = False,
+    include_slpi: bool = False,
+    include_spss: bool = False,
 ) -> Tuple[List[Tuple[str, Path]], List[str]]:
     """Collect (target_rel_subdir, source_dir) pairs and warnings."""
     packages: List[Tuple[str, Path]] = []
@@ -203,6 +207,12 @@ def discover_driver_sources(
         pipabt_cand = base / "pipabt"
         if pipabt_cand.is_dir() and contains_inf(pipabt_cand):
             packages.append(("09_ci_pipabt", pipabt_cand))
+        if hall:
+            pipahall_cand = base / "pipahall"
+            if pipahall_cand.is_dir() and contains_inf(pipahall_cand):
+                packages.append(("09b_ci_pipahall", pipahall_cand))
+            else:
+                warnings.append(f"CI driver package not found or missing .inf: {pipahall_cand}")
 
     # 2. Kona BSP batch packages (e.g., batch_base.txt)
     if kona_drivers:
@@ -298,8 +308,35 @@ def discover_driver_sources(
                 packages.append(("30_qcdx8250_pipa", qcdx))
             else:
                 warnings.append(f"staged qcdx8250_pipa not found under {staged_dir}")
-    elif audio:
-        warnings.append("--audio requested without --staged-dir; skipping staged_drivers/audio_pipa")
+        if cdsp:
+            cdsp_root = staged_dir / "cdsp_video_pipa"
+            if cdsp_root.is_dir():
+                soc_root = cdsp_root / "soc_drivers"
+                if soc_root.is_dir():
+                    for inf_path in sorted(soc_root.rglob("*.inf")):
+                        if not include_spss and inf_path.name.lower() == "qcsp8250.inf":
+                            continue
+                        src_dir = inf_path.parent
+                        rel_dir = src_dir.relative_to(soc_root).as_posix()
+                        packages.append((f"32_cdsp_soc/{rel_dir}", src_dir))
+                cdsp_ext = cdsp_root / "cdsp_ext"
+                if cdsp_ext.is_dir() and contains_inf(cdsp_ext):
+                    packages.append(("33_cdsp_ext_pipa", cdsp_ext))
+                else:
+                    warnings.append(f"staged cdsp_ext not found under {cdsp_root}")
+                if include_slpi:
+                    slpi_ext = cdsp_root / "slpi_ext"
+                    if slpi_ext.is_dir() and contains_inf(slpi_ext):
+                        packages.append(("34_slpi_ext_pipa", slpi_ext))
+                    else:
+                        warnings.append(f"--include-slpi requested but slpi_ext not found under {cdsp_root}")
+            else:
+                warnings.append(f"staged cdsp_video_pipa not found under {staged_dir} (run prepare_pipa_cdsp_video_driver.py)")
+    else:
+        if audio:
+            warnings.append("--audio requested without --staged-dir; skipping staged_drivers/audio_pipa")
+        if cdsp:
+            warnings.append("--cdsp requested without --staged-dir; skipping staged_drivers/cdsp_video_pipa")
 
     # 3b. QCA6390 ARM64 Wi-Fi driver (explicit --wifi-driver-dir or auto-discovered under staged_dir)
     if wifi or wifi_driver_dir:
@@ -478,6 +515,41 @@ def find_support_files(
     return cer, gop_reg
 
 
+USER_TOOL_BINARIES = (
+    ("pipa-control", "pipa-control.exe"),
+    ("pipa-brightness", "pipa-brightness.exe"),
+    ("pipa-audio-sync", "pipa-audio-sync.exe"),
+)
+
+
+def discover_user_tools(
+    artifacts_dir: Optional[Path],
+) -> Tuple[List[Tuple[str, Path]], List[str]]:
+    """Discover ARM64 user-mode tool executables under artifacts_dir/tools/ or artifacts_dir/<tool>/."""
+    found: List[Tuple[str, Path]] = []
+    warnings: List[str] = []
+    if not artifacts_dir:
+        return found, warnings
+
+    base = artifacts_dir / "pipa-drivers-arm64" if (artifacts_dir / "pipa-drivers-arm64").is_dir() else artifacts_dir
+    for tool_name, exe_name in USER_TOOL_BINARIES:
+        cands = (
+            base / "tools" / tool_name / exe_name,
+            base / "tools" / exe_name,
+            base / tool_name / exe_name,
+            base / exe_name,
+        )
+        hit = next((c for c in cands if c.is_file()), None)
+        if hit is not None:
+            found.append((exe_name, hit))
+
+    if not found:
+        warnings.append(
+            f"No user-mode ARM64 tools (pipa-control.exe / pipa-brightness.exe / pipa-audio-sync.exe) found under {base}"
+        )
+    return found, warnings
+
+
 def _reg_expand_sz_hex(value: str) -> str:
     """Encode a string as UTF-16LE null-terminated REG_EXPAND_SZ hex(2) bytes."""
     raw = (value + "\x00").encode("utf-16-le")
@@ -506,6 +578,11 @@ def build_unattend_xml(
     audio_keep_on: int = 1,
     tert_tdm_pin_init: int = 1,
     enable_speaker_amp: int = 1,
+    cdsp: bool = False,
+    enable_cpu_dvfs: int = 1,
+    enable_qmp_load_state: int = 1,
+    staged_tool_names: Optional[List[str]] = None,
+    tools_autostart: bool = False,
 ) -> str:
     """Build unattend.xml containing offlineServicing DriverPaths + specialize + oobeSystem."""
     if base_unattend.is_file():
@@ -649,6 +726,16 @@ def build_unattend_xml(
                 rf"reg add HKLM\SYSTEM\CurrentControlSet\Services\pipaamp\Parameters /v EnableSpeakerAmp /t REG_DWORD /d {enable_speaker_amp} /f",
             ]
         )
+    if cdsp:
+        extra_sync_cmds.extend(
+            [
+                rf"reg add HKLM\SYSTEM\CurrentControlSet\Services\qcpep\Parameters /v EnableCpuDvfs /t REG_DWORD /d {enable_cpu_dvfs} /f",
+                rf"reg add HKLM\SYSTEM\CurrentControlSet\Services\qcpep\Parameters /v EnableQmpLoadState /t REG_DWORD /d {enable_qmp_load_state} /f",
+                rf"reg add HKLM\SYSTEM\CurrentControlSet\Services\qcpep_8480\Parameters /v EnableCpuDvfs /t REG_DWORD /d {enable_cpu_dvfs} /f",
+                rf"reg add HKLM\SYSTEM\CurrentControlSet\Services\qcpep_8480\Parameters /v EnableQmpLoadState /t REG_DWORD /d {enable_qmp_load_state} /f",
+                r"reg add HKLM\SYSTEM\CurrentControlSet\Services\qcsubsys\Parameters /v CdspRestartEnabled /t REG_DWORD /d 0 /f",
+            ]
+        )
 
     for cmd in extra_sync_cmds:
         if cmd in existing_cmds:
@@ -691,6 +778,40 @@ def build_unattend_xml(
                     o_el.text = str(fl_next)
                     c_el = ET.SubElement(sc, _u("CommandLine"))
                     c_el.text = pnp_cmd
+                    fl_next += 1
+            if tools_autostart and staged_tool_names:
+                flc = shell_comp.find(_u("FirstLogonCommands"))
+                if flc is None:
+                    flc = ET.SubElement(shell_comp, _u("FirstLogonCommands"))
+                fl_orders = []
+                fl_cmds = set()
+                for sc in flc.findall(_u("SynchronousCommand")):
+                    o_el = sc.find(_u("Order"))
+                    c_el = sc.find(_u("CommandLine"))
+                    if o_el is not None and o_el.text and o_el.text.isdigit():
+                        fl_orders.append(int(o_el.text))
+                    if c_el is not None and c_el.text:
+                        fl_cmds.add(c_el.text.strip())
+                fl_next = (max(fl_orders) + 1) if fl_orders else 1
+                # Prefer unified pipa-control.exe if present; otherwise register individual helpers
+                autostart_targets = (
+                    ["pipa-control.exe"]
+                    if "pipa-control.exe" in staged_tool_names
+                    else [n for n in ("pipa-brightness.exe", "pipa-audio-sync.exe") if n in staged_tool_names]
+                )
+                for exe_name in autostart_targets:
+                    task_name = "PipaTool_" + Path(exe_name).stem.replace("-", "_")
+                    task_cmd = (
+                        f'schtasks /Create /F /RL HIGHEST /SC ONLOGON /TN "{task_name}" '
+                        f'/TR "C:\\pipa-tools\\{exe_name}"'
+                    )
+                    if task_cmd not in fl_cmds:
+                        sc = ET.SubElement(flc, _u("SynchronousCommand"), {_wcm("action"): "add"})
+                        o_el = ET.SubElement(sc, _u("Order"))
+                        o_el.text = str(fl_next)
+                        c_el = ET.SubElement(sc, _u("CommandLine"))
+                        c_el.text = task_cmd
+                        fl_next += 1
 
     ET.indent(root, space="  ")
     return '<?xml version="1.0" encoding="utf-8"?>\n' + ET.tostring(root, encoding="unicode") + "\n"
@@ -712,6 +833,9 @@ def build_offline_reg_files(
     audio_keep_on: int = 1,
     tert_tdm_pin_init: int = 1,
     enable_speaker_amp: int = 1,
+    cdsp: bool = False,
+    enable_cpu_dvfs: int = 1,
+    enable_qmp_load_state: int = 1,
 ) -> Tuple[str, str]:
     """Generate Windows Registry .reg content for SYSTEM and SOFTWARE hives."""
     sys_lines = [
@@ -739,6 +863,9 @@ def build_offline_reg_files(
     if audio:
         sys_lines.append(f'"AudioKeepOn"=dword:{audio_keep_on:08x}')
         sys_lines.append(f'"TertTdmPinInit"=dword:{tert_tdm_pin_init:08x}')
+    if cdsp:
+        sys_lines.append(f'"EnableCpuDvfs"=dword:{enable_cpu_dvfs:08x}')
+        sys_lines.append(f'"EnableQmpLoadState"=dword:{enable_qmp_load_state:08x}')
     sys_lines.extend(
         [
             "",
@@ -754,6 +881,9 @@ def build_offline_reg_files(
     if audio:
         sys_lines.append(f'"AudioKeepOn"=dword:{audio_keep_on:08x}')
         sys_lines.append(f'"TertTdmPinInit"=dword:{tert_tdm_pin_init:08x}')
+    if cdsp:
+        sys_lines.append(f'"EnableCpuDvfs"=dword:{enable_cpu_dvfs:08x}')
+        sys_lines.append(f'"EnableQmpLoadState"=dword:{enable_qmp_load_state:08x}')
     if use_pipagpu:
         sys_lines.extend(
             [
@@ -784,6 +914,15 @@ def build_offline_reg_files(
                 "",
                 "[HKEY_LOCAL_MACHINE\\SYSTEM\\ControlSet001\\Services\\pipaamp\\Parameters]",
                 f'"EnableSpeakerAmp"=dword:{enable_speaker_amp:08x}',
+            ]
+        )
+    if cdsp:
+        sys_lines.extend(
+            [
+                "",
+                "[HKEY_LOCAL_MACHINE\\SYSTEM\\ControlSet001\\Services\\qcsubsys\\Parameters]",
+                '"CdspRestartEnabled"=dword:00000000',
+                '"SpssRestartEnabled"=dword:00000000',
             ]
         )
     sys_lines.append("")
@@ -1128,6 +1267,22 @@ def run_staging(args: argparse.Namespace) -> int:
     effective_gpu_stage = "gpu" if (args.all and args.gpu_stage == "none") else args.gpu_stage
     use_pipagpu = (effective_gpu_stage in ("deps", "gpu")) and (not args.no_pipagpu)
     audio = bool(args.audio or (args.all and staged_dir is not None and (staged_dir / "audio_pipa").is_dir()))
+    cdsp = bool(args.cdsp or (args.all and staged_dir is not None and (staged_dir / "cdsp_video_pipa").is_dir()))
+    art_base = (
+        (artifacts_dir / "pipa-drivers-arm64")
+        if (artifacts_dir and (artifacts_dir / "pipa-drivers-arm64").is_dir())
+        else artifacts_dir
+    )
+    hall = bool(args.hall or (args.all and art_base is not None and (art_base / "pipahall").is_dir()))
+    tools_requested = bool(args.tools or args.tools_autostart)
+    tools_files, tools_warnings = (
+        discover_user_tools(artifacts_dir)
+        if (tools_requested or (args.all and artifacts_dir is not None))
+        else ([], [])
+    )
+    if args.all and not tools_requested:
+        # Don't warn under --all if optional user-mode tools aren't built yet
+        tools_warnings = []
     has_gpu_logs = effective_gpu_stage in ("deps", "gpu")
 
     execute = bool(args.apply or args.execute)
@@ -1161,6 +1316,10 @@ def run_staging(args: argparse.Namespace) -> int:
         wifi=wifi,
         wifi_driver_dir=wifi_driver_dir,
         audio=audio,
+        hall=hall,
+        cdsp=cdsp,
+        include_slpi=args.include_slpi,
+        include_spss=args.include_spss,
     )
     fw_files, fw_warnings = discover_firmware_files(
         firmware_dir,
@@ -1199,6 +1358,11 @@ def run_staging(args: argparse.Namespace) -> int:
         audio_keep_on=args.audio_keep_on,
         tert_tdm_pin_init=args.tert_tdm_pin_init,
         enable_speaker_amp=args.enable_speaker_amp,
+        cdsp=cdsp,
+        enable_cpu_dvfs=args.enable_cpu_dvfs,
+        enable_qmp_load_state=args.enable_qmp_load_state,
+        staged_tool_names=[exe for exe, _ in tools_files],
+        tools_autostart=bool(args.tools_autostart),
     )
     sys_reg_txt, sw_reg_txt = build_offline_reg_files(
         display_keep_on=args.display_keep_on,
@@ -1216,6 +1380,9 @@ def run_staging(args: argparse.Namespace) -> int:
         audio_keep_on=args.audio_keep_on,
         tert_tdm_pin_init=args.tert_tdm_pin_init,
         enable_speaker_amp=args.enable_speaker_amp,
+        cdsp=cdsp,
+        enable_cpu_dvfs=args.enable_cpu_dvfs,
+        enable_qmp_load_state=args.enable_qmp_load_state,
     )
 
     print("=== woa-pipa Offline Driver & Unattend Stager ===")
@@ -1224,6 +1391,11 @@ def run_staging(args: argparse.Namespace) -> int:
     print(f"Type-C/Battery : {'enabled' if typec_battery else 'disabled'} (battery_driver={args.battery_driver}, UsbTypecKeepOn={args.usb_typec_keep_on}, EnableFastChargePump={args.enable_fast_charge_pump})")
     print(f"Wi-Fi (PCIe0)  : {'enabled' if wifi else 'disabled'} (PcieKeepOn={args.pcie_keep_on}, WcnVoteLdo16a={args.wcn_vote_ldo16a})")
     print(f"Audio          : {'enabled' if audio else 'disabled'} (AudioKeepOn={args.audio_keep_on}, TertTdmPinInit={args.tert_tdm_pin_init}, EnableSpeakerAmp={args.enable_speaker_amp})")
+    print(f"Hall Lid       : {'enabled' if hall else 'disabled'}")
+    print(f"CDSP / Video   : {'enabled' if cdsp else 'disabled'} (EnableCpuDvfs={args.enable_cpu_dvfs}, EnableQmpLoadState={args.enable_qmp_load_state}, SLPI={args.include_slpi}, SPSS={args.include_spss})")
+    print(f"User Tools     : {len(tools_files)} staged (autostart={'enabled' if args.tools_autostart else 'disabled'})")
+    for exe_name, src_exe in tools_files:
+        print(f"  - {src_exe} -> <win>/pipa-tools/{exe_name}")
     print(f"GPU stage      : {effective_gpu_stage} (pipagpu={'enabled' if use_pipagpu else 'disabled'}, ForceGxOn={args.force_gx_on})")
     print(f"Driver packages: {len(packages)}")
     for rel, src in packages:
@@ -1235,7 +1407,7 @@ def run_staging(args: argparse.Namespace) -> int:
     print(f"GOP handoff reg : {gop_reg_path if gop_reg_path else 'none'}")
     print(f"Offline hivex   : {'available' if shutil.which('hivexregedit') else 'not found (will rely on generated .reg + specialize/first-boot)'}")
 
-    for w in pkg_warnings + fw_warnings:
+    for w in pkg_warnings + fw_warnings + tools_warnings:
         print(f"WARNING: {w}")
 
     if not execute:
@@ -1278,6 +1450,13 @@ def run_staging(args: argparse.Namespace) -> int:
     for src, dst_name in fw_files:
         shutil.copy2(src, sys32_drivers / dst_name)
         total_files += 1
+
+    if tools_files:
+        tools_dst = win_root / "pipa-tools"
+        tools_dst.mkdir(parents=True, exist_ok=True)
+        for exe_name, src_exe in tools_files:
+            shutil.copy2(src_exe, tools_dst / exe_name)
+            total_files += 1
 
     if cer_path:
         shutil.copy2(cer_path, drivers_dst / "pipa_test_cert.cer")
@@ -1387,7 +1566,15 @@ def build_arg_parser() -> argparse.ArgumentParser:
     ap.add_argument("--wifi", action="store_true", help="Enable QCA6390 PCIe0 Wi-Fi defaults (PcieKeepOn/WcnVoteLdo16a), auto-discover staged_drivers/qca6390_wifi_arm64, and stage read_pcie_status.ps1 + dump_wifi.cmd")
     ap.add_argument("--wifi-driver-dir", help="Explicit directory containing WHQL-signed QCA6390 (PCI\\VEN_17CB&DEV_1101) ARM64 driver package (implies --wifi)")
     ap.add_argument("--audio", action="store_true", help="Include Kona Audio INFs (batch_audio.txt), staged_drivers/audio_pipa, pipaamp, aw882xx_acf.bin, AudioKeepOn/TertTdmPinInit/EnableSpeakerAmp, and dump_audio.cmd")
-    ap.add_argument("--all", action="store_true", help="Stage full pipa stack (implies --typec-battery, --wifi, full --gpu-stage gpu when omitted, and --audio when staged_dir/audio_pipa exists)")
+    ap.add_argument("--hall", action="store_true", help="Include CI-built pipahall (ACPI\\PIPA0C0D magnetic cover Hall lid sensor driver)")
+    ap.add_argument("--cdsp", action="store_true", help="Include staged_drivers/cdsp_video_pipa (Hexagon 698 CDSP, Venus video, FastRPC, and Kona SoC drivers) plus EnableCpuDvfs/EnableQmpLoadState")
+    ap.add_argument("--include-slpi", action="store_true", help="With --cdsp/--all, also stage re-signed slpi_ext/qcsubsys_ext_scss8250.inf")
+    ap.add_argument("--include-spss", action="store_true", help="With --cdsp/--all, also stage SecurityProcessor/qcsp8250.inf (disabled by default)")
+    ap.add_argument("--tools", action="store_true", help="Stage ARM64 user-mode tools (pipa-control.exe, pipa-brightness.exe, pipa-audio-sync.exe) from artifacts_dir into C:\\pipa-tools\\")
+    ap.add_argument("--tools-autostart", action="store_true", help="With --tools/--all, register FirstLogonCommands Windows logon scheduled task(s) for staged user-mode tools (implies --tools)")
+    ap.add_argument("--enable-cpu-dvfs", type=int, choices=(0, 1), default=1, help="EnableCpuDvfs registry value for qcpep/qcpep_8480 when --cdsp is enabled (default: 1)")
+    ap.add_argument("--enable-qmp-load-state", type=int, choices=(0, 1), default=1, help="EnableQmpLoadState registry value for qcpep/qcpep_8480 when --cdsp is enabled (default: 1)")
+    ap.add_argument("--all", action="store_true", help="Stage full pipa stack (implies --typec-battery, --wifi, --gpu-stage gpu when omitted, --hall/--tools when present in artifacts_dir, and --audio/--cdsp when staged_dir packages exist)")
     ap.add_argument("--display-keep-on", type=int, choices=(0, 1), default=1, help="GpuDisplayKeepOn registry value for qcpep/qcpep_8480 (default: 1)")
     ap.add_argument("--usb-typec-keep-on", type=int, choices=(0, 1), default=1, help="UsbTypecKeepOn registry value for qcpep/qcpep_8480 (default: 1)")
     ap.add_argument("--enable-fast-charge-pump", type=int, choices=(0, 1), default=0, help="EnableFastChargePump registry value for pipabatt (default: 0, safe monitor-only)")

@@ -80,8 +80,8 @@ static const CHAR g_TlmmTileMap[PIPA_TLMM_PIN_CNT + 1] =
 #define AW_SYSCTRL_HMUTE            0x0080u
 #define AW_SYSCTRL_DEFAULT_ACTIVE   0x3240u
 
-#define AW_SYSCTRL2_VOL_MASK        0x03FFu
-#define AW_SAFE_INIT_VOL_ATTEN      0x0060u /* 96 * 0.125 dB = -12.0 dB safe initial cap */
+#define AW_SYSCTRL2_VOL_MASK        PIPAAMP_VOL_MAX_ATTEN
+#define AW_SAFE_INIT_VOL_ATTEN      PIPAAMP_VOL_DEFAULT_MIN_ATTEN /* 96 * 0.125 dB = -12.0 dB safe floor */
 
 /* AW88261 SYSST (0x01) status and fault bits */
 #define AW_SYSST_PLLS               0x0001u /* Bit 0: PLL locked */
@@ -225,12 +225,19 @@ typedef struct _DEV_CTX {
     BOOLEAN uidResolved;
     BOOLEAN hwReady;
     BOOLEAN userMuted;
+    BOOLEAN hasRuntimeMute;
+    BOOLEAN runtimeMuted;
     BOOLEAN hasRuntimeVol;
     ULONG runtimeVolAtten;
     BOOLEAN hasFaultRecoveryTime;
     ULONGLONG lastFaultRecovery100ns;
     ULONG initVolAtten;
+    ULONG minVolAtten;
     USHORT activeSysCtrl;
+    BOOLEAN hasRuntimeProfile;
+    ULONG activeProfile;
+    ULONG profileCount;
+    ULONG profileIds[PIPAAMP_MAX_PROFILES];
     PIPAAMP_STATUS status;
 } DEV_CTX, *PDEV_CTX;
 WDF_DECLARE_CONTEXT_TYPE_WITH_NAME(DEV_CTX, GetCtx)
@@ -804,9 +811,43 @@ static VOID PipaAmpSaveTelemetryRegistry(_In_ WDFDEVICE dev, _In_ const PIPAAMP_
     PipaAmpAssignDword(k, L"IrqCount",         s->IrqCount);
     PipaAmpAssignDword(k, L"LastI2cStatus",    s->LastI2cStatus);
     PipaAmpAssignDword(k, L"CurrentVolAtten",  s->CurrentVolAtten);
+    PipaAmpAssignDword(k, L"MinVolAtten",      s->MinVolAtten);
     PipaAmpAssignDword(k, L"FaultRecoveries",  s->FaultRecoveries);
 
     WdfRegistryClose(k);
+}
+
+_IRQL_requires_max_(PASSIVE_LEVEL)
+static VOID PipaAmpSaveServiceStatusRegistry(_In_ ULONG activeProfile, _In_ ULONG profileCount)
+{
+    UNICODE_STRING keyPath;
+    UNICODE_STRING valName;
+    OBJECT_ATTRIBUTES oa;
+    HANDLE hKey = NULL;
+    ULONG disp = 0u;
+    NTSTATUS st;
+
+    if (KeGetCurrentIrql() != PASSIVE_LEVEL) {
+        return;
+    }
+
+    RtlInitUnicodeString(
+        &keyPath,
+        L"\\Registry\\Machine\\SYSTEM\\CurrentControlSet\\Services\\pipaamp\\Status");
+    InitializeObjectAttributes(&oa, &keyPath, OBJ_KERNEL_HANDLE | OBJ_CASE_INSENSITIVE, NULL, NULL);
+
+    st = ZwCreateKey(&hKey, KEY_WRITE, &oa, 0u, NULL, REG_OPTION_NON_VOLATILE, &disp);
+    if (!NT_SUCCESS(st) || hKey == NULL) {
+        return;
+    }
+
+    RtlInitUnicodeString(&valName, L"ActiveProfile");
+    (VOID)ZwSetValueKey(hKey, &valName, 0u, REG_DWORD, &activeProfile, (ULONG)sizeof(activeProfile));
+
+    RtlInitUnicodeString(&valName, L"ProfileCount");
+    (VOID)ZwSetValueKey(hKey, &valName, 0u, REG_DWORD, &profileCount, (ULONG)sizeof(profileCount));
+
+    ZwClose(hKey);
 }
 
 _IRQL_requires_max_(PASSIVE_LEVEL)
@@ -1072,12 +1113,159 @@ static NTSTATUS PipaAmpReadFileAll(
     return st;
 }
 
-_IRQL_requires_max_(PASSIVE_LEVEL)
-static BOOLEAN PipaAmpLoadAcfRegsForChannel(
+static VOID PipaAmpProfileNameForAcfId(
+    _In_ ULONG acfProfileId,
+    _In_ BOOLEAN acfLoaded,
+    _Out_writes_bytes_(nameCap) CHAR *nameOut,
+    _In_ ULONG nameCap
+)
+{
+    PCSTR label = NULL;
+
+    if (nameCap == 0u) {
+        return;
+    }
+    RtlZeroMemory(nameOut, nameCap);
+
+    if (!acfLoaded) {
+        label = "Fallback";
+    } else {
+        switch (acfProfileId) {
+        case 0u:  label = "Music";      break;
+        case 1u:  label = "Voice";      break;
+        case 2u:  label = "VoIP";       break;
+        case 3u:  label = "Ringtone";   break;
+        case 4u:  label = "Headset";    break;
+        case 5u:  label = "LowPower";   break;
+        case 6u:  label = "Bypass";     break;
+        case 7u:  label = "MMI / Flat"; break;
+        case 8u:  label = "FM";         break;
+        case 9u:  label = "Notify";     break;
+        case 10u: label = "Voice / Rx"; break;
+        default:  label = NULL;         break;
+        }
+    }
+
+    if (label != NULL) {
+        (VOID)RtlStringCbCopyA(nameOut, nameCap, label);
+    } else {
+        (VOID)RtlStringCbPrintfA(nameOut, nameCap, "Profile %lu", acfProfileId);
+    }
+}
+
+/* Caller holds c->lock. */
+static VOID PipaAmpFillProfileStateLocked(
+    _In_ const DEV_CTX *c,
+    _Out_ PPIPAAMP_PROFILE_STATE outState
+)
+{
+    ULONG i;
+    ULONG cnt = c->profileCount;
+    BOOLEAN acfLoaded = (c->status.AcfLoaded != 0u) ? TRUE : FALSE;
+
+    RtlZeroMemory(outState, sizeof(*outState));
+    outState->StructSize = (ULONG)sizeof(PIPAAMP_PROFILE_STATE);
+
+    if (cnt == 0u || cnt > PIPAAMP_MAX_PROFILES) {
+        cnt = 1u;
+    }
+    outState->ProfileCount = cnt;
+    outState->ActiveProfile = (c->activeProfile < cnt) ? c->activeProfile : 0u;
+    outState->ActiveAcfProfileId = c->profileIds[outState->ActiveProfile];
+
+    for (i = 0u; i < cnt; i++) {
+        outState->ProfileIds[i] = c->profileIds[i];
+        PipaAmpProfileNameForAcfId(
+            c->profileIds[i],
+            acfLoaded,
+            outState->ProfileNames[i],
+            PIPAAMP_PROFILE_NAME_LEN);
+    }
+}
+
+static VOID PipaAmpDiscoverAcfProfiles(
+    _In_reads_(ddeNum) const AW_ACF_DDE *ddes,
+    _In_ ULONG ddeNum,
     _In_ ULONG channel,
     _In_ ULONG i2cAddr,
+    _Out_writes_(PIPAAMP_MAX_PROFILES) ULONG *profileIdsOut,
+    _Out_ ULONG *profileCountOut
+)
+{
+    ULONG i;
+    ULONG j;
+    ULONG cnt = 0u;
+    BOOLEAN hasSpecific = FALSE;
+
+    RtlZeroMemory(profileIdsOut, sizeof(ULONG) * PIPAAMP_MAX_PROFILES);
+    *profileCountOut = 0u;
+
+    for (i = 0u; i < ddeNum; i++) {
+        const AW_ACF_DDE *dde = &ddes[i];
+        if (dde->DataType != AW_ACF_DATA_TYPE_REG) {
+            continue;
+        }
+        if ((dde->DevAddr != 0xFFFFu && (ULONG)dde->DevAddr == i2cAddr) ||
+            (ULONG)dde->DevIndex == channel) {
+            hasSpecific = TRUE;
+            break;
+        }
+    }
+
+    for (i = 0u; i < ddeNum && cnt < PIPAAMP_MAX_PROFILES; i++) {
+        const AW_ACF_DDE *dde = &ddes[i];
+        ULONG prof;
+        BOOLEAN dup = FALSE;
+        BOOLEAN match;
+
+        if (dde->DataType != AW_ACF_DATA_TYPE_REG) {
+            continue;
+        }
+        if (hasSpecific) {
+            match = ((dde->DevAddr != 0xFFFFu && (ULONG)dde->DevAddr == i2cAddr) ||
+                     (ULONG)dde->DevIndex == channel) ? TRUE : FALSE;
+        } else {
+            match = (dde->DevIndex == 0u) ? TRUE : FALSE;
+        }
+        if (!match) {
+            continue;
+        }
+
+        prof = (ULONG)dde->Profile;
+        for (j = 0u; j < cnt; j++) {
+            if (profileIdsOut[j] == prof) {
+                dup = TRUE;
+                break;
+            }
+        }
+        if (!dup) {
+            profileIdsOut[cnt++] = prof;
+        }
+    }
+
+    /* Sort ascending (keeping AW_ACF_PROFILE_MUSIC = 0 at index 0 if present). */
+    for (i = 0u; i < cnt; i++) {
+        for (j = i + 1u; j < cnt; j++) {
+            if (profileIdsOut[j] < profileIdsOut[i]) {
+                ULONG tmp = profileIdsOut[i];
+                profileIdsOut[i] = profileIdsOut[j];
+                profileIdsOut[j] = tmp;
+            }
+        }
+    }
+
+    *profileCountOut = cnt;
+}
+
+_IRQL_requires_max_(PASSIVE_LEVEL)
+static BOOLEAN PipaAmpLoadAcfRegsForProfile(
+    _In_ ULONG channel,
+    _In_ ULONG i2cAddr,
+    _In_ USHORT targetProfileId,
     _Out_writes_(AW_ACF_MAX_REGS) AW_ACF_REG_ENTRY *regsOut,
-    _Out_ ULONG *regCountOut
+    _Out_ ULONG *regCountOut,
+    _Out_writes_opt_(PIPAAMP_MAX_PROFILES) ULONG *profileIdsOut,
+    _Out_opt_ ULONG *profileCountOut
 )
 {
     UCHAR *raw = NULL;
@@ -1097,6 +1285,12 @@ static BOOLEAN PipaAmpLoadAcfRegsForChannel(
     const AW_ACF_REG_ENTRY *srcRegs;
 
     *regCountOut = 0u;
+    if (profileIdsOut != NULL) {
+        RtlZeroMemory(profileIdsOut, sizeof(ULONG) * PIPAAMP_MAX_PROFILES);
+    }
+    if (profileCountOut != NULL) {
+        *profileCountOut = 0u;
+    }
 
     st = PipaAmpReadFileAll(AW_ACF_FILE_PATH, &raw, &rawLen);
     if (!NT_SUCCESS(st) || raw == NULL) {
@@ -1130,9 +1324,13 @@ static BOOLEAN PipaAmpLoadAcfRegsForChannel(
     }
 
     ddes = (const AW_ACF_DDE *)(raw + hdr->HdrSize);
+    if (profileIdsOut != NULL && profileCountOut != NULL) {
+        PipaAmpDiscoverAcfProfiles(ddes, hdr->DdeNum, channel, i2cAddr, profileIdsOut, profileCountOut);
+    }
+
     for (i = 0u; i < hdr->DdeNum; i++) {
         const AW_ACF_DDE *dde = &ddes[i];
-        if (dde->DataType != AW_ACF_DATA_TYPE_REG || dde->Profile != AW_ACF_PROFILE_MUSIC) {
+        if (dde->DataType != AW_ACF_DATA_TYPE_REG || dde->Profile != targetProfileId) {
             continue;
         }
         if (dde->DevAddr != 0xFFFFu && (ULONG)dde->DevAddr == i2cAddr) {
@@ -1152,7 +1350,7 @@ static BOOLEAN PipaAmpLoadAcfRegsForChannel(
         chosen = fallbackZero;
     }
     if (chosen == NULL) {
-        LOG("ACF has no matching REG/MUSIC DDE for ch=%lu", channel);
+        LOG("ACF has no matching REG DDE for ch=%lu prof=%lu", channel, (ULONG)targetProfileId);
         ExFreePoolWithTag(raw, PIPAAMP_POOL_TAG);
         return FALSE;
     }
@@ -1255,7 +1453,11 @@ static NTSTATUS PipaAmpRefreshRegsLocked(_In_ PDEV_CTX c)
 
 /* Caller holds c->lock at PASSIVE_LEVEL. */
 _IRQL_requires_max_(PASSIVE_LEVEL)
-static NTSTATUS PipaAmpSetMuteLocked(_In_ PDEV_CTX c, _In_ BOOLEAN mute)
+static NTSTATUS PipaAmpSetMuteLocked(
+    _In_ PDEV_CTX c,
+    _In_ BOOLEAN mute,
+    _In_ BOOLEAN updateRuntime
+)
 {
     NTSTATUS st;
     USHORT baseCtrl = c->activeSysCtrl;
@@ -1277,7 +1479,11 @@ static NTSTATUS PipaAmpSetMuteLocked(_In_ PDEV_CTX c, _In_ BOOLEAN mute)
         return st;
     }
 
-    c->userMuted = mute;
+    if (updateRuntime) {
+        c->userMuted = mute;
+        c->hasRuntimeMute = TRUE;
+        c->runtimeMuted = mute;
+    }
     c->status.Muted = mute ? 1u : 0u;
     c->status.AmpState = (ULONG)(mute ? PIPAAMP_STATE_MUTED : PIPAAMP_STATE_ACTIVE);
     (VOID)PipaAmpRefreshRegsLocked(c);
@@ -1307,6 +1513,9 @@ static NTSTATUS PipaAmpSetVolumeLocked(_In_ PDEV_CTX c, _In_ ULONG volAtten)
     USHORT newCtrl2;
     const USHORT keepMask = (USHORT)(0xFFFFu & ~AW_SYSCTRL2_VOL_MASK);
 
+    if (volAtten < c->minVolAtten) {
+        volAtten = c->minVolAtten;
+    }
     if (volAtten > AW_SYSCTRL2_VOL_MASK) {
         volAtten = AW_SYSCTRL2_VOL_MASK;
     }
@@ -1433,11 +1642,64 @@ static NTSTATUS PipaAmpApplyFallbackSequenceLocked(
     }
 
     c->activeSysCtrl = AW_SYSCTRL_DEFAULT_ACTIVE;
-    st = PipaAmpSetMuteLocked(c, !shouldEnable);
+    st = PipaAmpSetMuteLocked(c, !shouldEnable, FALSE);
     if (NT_SUCCESS(st)) {
         count++;
     }
     *writesOut = count;
+    return st;
+}
+
+/* Caller holds c->lock at PASSIVE_LEVEL. */
+_IRQL_requires_max_(PASSIVE_LEVEL)
+static NTSTATUS PipaAmpApplyAcfRegsLocked(
+    _In_ PDEV_CTX c,
+    _In_reads_(acfCount) const AW_ACF_REG_ENTRY *acfRegs,
+    _In_ ULONG acfCount,
+    _In_ ULONG overrideRxSlot,
+    _Out_ USHORT *acfSysCtrlOut,
+    _Out_ ULONG *writesOut
+)
+{
+    ULONG idx;
+    ULONG writesDone = 0u;
+    USHORT acfSysCtrl = AW_SYSCTRL_DEFAULT_ACTIVE;
+    NTSTATUS st = STATUS_SUCCESS;
+
+    for (idx = 0u; idx < acfCount; idx++) {
+        USHORT rAddr = acfRegs[idx].Reg;
+        USHORT rVal = acfRegs[idx].Value;
+
+        if (rAddr > PIPAAMP_MAX_REG_ADDR) {
+            continue;
+        }
+        if (rAddr == AW_REG_ID || rAddr == AW_REG_SYSST || rAddr == AW_REG_SYSINT) {
+            continue;
+        }
+        if (rAddr == AW_REG_SYSCTRL) {
+            acfSysCtrl = rVal;
+            continue;
+        }
+        if (rAddr == AW_REG_SYSCTRL2) {
+            rVal = PipaAmpApplySafeVolCap(rVal, c->initVolAtten);
+        } else if (overrideRxSlot != 0u) {
+            ULONG rxSlot = c->status.RxSlot & 0xFu;
+            if (rAddr == AW_REG_I2SCTRL1) {
+                rVal = (rxSlot == 0u) ? 0x34E8u : 0x38E8u;
+            } else if (rAddr == AW_REG_I2SCTRL2) {
+                rVal = (USHORT)(0x3000u | (rxSlot << 8) | (rxSlot << 4) | rxSlot);
+            }
+        }
+
+        st = PipaAmpWriteReg16(c, (UCHAR)rAddr, rVal);
+        if (!NT_SUCCESS(st)) {
+            break;
+        }
+        writesDone++;
+    }
+
+    *acfSysCtrlOut = acfSysCtrl;
+    *writesOut = writesDone;
     return st;
 }
 
@@ -1451,15 +1713,40 @@ static NTSTATUS PipaAmpInitializeHardware(_In_ PDEV_CTX c)
     NTSTATUS st;
     ULONG enableAmp;
     ULONG initAtten;
+    ULONG minAtten;
     ULONG overrideRxSlot;
     BOOLEAN shouldEnable;
     ULONG writesDone = 0u;
     USHORT acfSysCtrl = AW_SYSCTRL_DEFAULT_ACTIVE;
+    ULONG discProfiles[PIPAAMP_MAX_PROFILES];
+    ULONG discCount = 0u;
+    ULONG targetProfIdx = 0u;
+    USHORT targetAcfProfId = AW_ACF_PROFILE_MUSIC;
+    ULONG savedActiveProfile = 0u;
+    ULONG savedProfileCount = 1u;
     PIPAAMP_STATUS snap;
 
+    RtlZeroMemory(discProfiles, sizeof(discProfiles));
     enableAmp = PipaAmpQueryRegDwordWithFallback(c->device, L"EnableSpeakerAmp", 1u);
-    initAtten = PipaAmpQueryRegDwordWithFallback(c->device, L"InitialVolAtten", AW_SAFE_INIT_VOL_ATTEN);
+    minAtten = PipaAmpQueryRegDwordWithFallback(c->device, L"MinVolAtten", AW_SAFE_INIT_VOL_ATTEN);
+    if (minAtten > AW_SYSCTRL2_VOL_MASK) {
+        minAtten = AW_SYSCTRL2_VOL_MASK;
+    }
+    initAtten = PipaAmpQueryRegDwordWithFallback(c->device, L"InitialVolAtten", minAtten);
+    if (initAtten < minAtten) {
+        initAtten = minAtten;
+    }
+    if (initAtten > AW_SYSCTRL2_VOL_MASK) {
+        initAtten = AW_SYSCTRL2_VOL_MASK;
+    }
     overrideRxSlot = PipaAmpQueryRegDwordWithFallback(c->device, L"OverrideRxSlotFromAcpi", 0u);
+
+    WdfWaitLockAcquire(c->lock, NULL);
+    if (c->hasRuntimeProfile && c->activeProfile < c->profileCount && c->profileCount <= PIPAAMP_MAX_PROFILES) {
+        targetProfIdx = c->activeProfile;
+        targetAcfProfId = (USHORT)c->profileIds[targetProfIdx];
+    }
+    WdfWaitLockRelease(c->lock);
 
     /* Load and verify ACF file outside WDFWAITLOCK at PASSIVE_LEVEL */
     acfRegs = (AW_ACF_REG_ENTRY *)ExAllocatePool2(
@@ -1467,7 +1754,26 @@ static NTSTATUS PipaAmpInitializeHardware(_In_ PDEV_CTX c)
         AW_ACF_MAX_REGS * sizeof(AW_ACF_REG_ENTRY),
         PIPAAMP_POOL_TAG);
     if (acfRegs != NULL) {
-        acfOk = PipaAmpLoadAcfRegsForChannel(c->status.Channel, c->status.I2cAddr, acfRegs, &acfCount);
+        acfOk = PipaAmpLoadAcfRegsForProfile(
+            c->status.Channel,
+            c->status.I2cAddr,
+            targetAcfProfId,
+            acfRegs,
+            &acfCount,
+            discProfiles,
+            &discCount);
+        if (!acfOk && targetAcfProfId != AW_ACF_PROFILE_MUSIC) {
+            targetProfIdx = 0u;
+            targetAcfProfId = AW_ACF_PROFILE_MUSIC;
+            acfOk = PipaAmpLoadAcfRegsForProfile(
+                c->status.Channel,
+                c->status.I2cAddr,
+                AW_ACF_PROFILE_MUSIC,
+                acfRegs,
+                &acfCount,
+                discProfiles,
+                &discCount);
+        }
     }
 
     /* Pulse active-high hardware reset pin (LOW -> 2 ms -> HIGH -> 3 ms) */
@@ -1484,8 +1790,16 @@ static NTSTATUS PipaAmpInitializeHardware(_In_ PDEV_CTX c)
     }
 
     c->status.EnableSpeakerAmp = (enableAmp != 0u) ? 1u : 0u;
+    c->minVolAtten = minAtten;
+    c->status.MinVolAtten = minAtten;
     c->initVolAtten = initAtten;
-    c->userMuted = (c->status.EnableSpeakerAmp == 0u) ? TRUE : FALSE;
+    if (c->status.EnableSpeakerAmp == 0u) {
+        c->userMuted = TRUE;
+    } else if (c->hasRuntimeMute) {
+        c->userMuted = c->runtimeMuted;
+    } else {
+        c->userMuted = FALSE;
+    }
     shouldEnable = !c->userMuted;
 
     st = PipaAmpReadReg16(c, AW_REG_ID, &chipId);
@@ -1532,45 +1846,10 @@ static NTSTATUS PipaAmpInitializeHardware(_In_ PDEV_CTX c)
     PipaAmpSleepMs(2u);
 
     if (acfOk && acfCount > 0u && acfRegs != NULL) {
-        ULONG idx;
-        BOOLEAN appliedAll = TRUE;
-
-        for (idx = 0u; idx < acfCount; idx++) {
-            USHORT rAddr = acfRegs[idx].Reg;
-            USHORT rVal = acfRegs[idx].Value;
-
-            if (rAddr > PIPAAMP_MAX_REG_ADDR) {
-                continue;
-            }
-            if (rAddr == AW_REG_ID || rAddr == AW_REG_SYSST || rAddr == AW_REG_SYSINT) {
-                continue;
-            }
-            if (rAddr == AW_REG_SYSCTRL) {
-                acfSysCtrl = rVal;
-                continue;
-            }
-            if (rAddr == AW_REG_SYSCTRL2) {
-                rVal = PipaAmpApplySafeVolCap(rVal, c->initVolAtten);
-            } else if (overrideRxSlot != 0u) {
-                ULONG rxSlot = c->status.RxSlot & 0xFu;
-                if (rAddr == AW_REG_I2SCTRL1) {
-                    rVal = (rxSlot == 0u) ? 0x34E8u : 0x38E8u;
-                } else if (rAddr == AW_REG_I2SCTRL2) {
-                    rVal = (USHORT)(0x3000u | (rxSlot << 8) | (rxSlot << 4) | rxSlot);
-                }
-            }
-
-            st = PipaAmpWriteReg16(c, (UCHAR)rAddr, rVal);
-            if (!NT_SUCCESS(st)) {
-                appliedAll = FALSE;
-                break;
-            }
-            writesDone++;
-        }
-
-        if (appliedAll) {
+        st = PipaAmpApplyAcfRegsLocked(c, acfRegs, acfCount, overrideRxSlot, &acfSysCtrl, &writesDone);
+        if (NT_SUCCESS(st)) {
             c->activeSysCtrl = acfSysCtrl;
-            st = PipaAmpSetMuteLocked(c, !shouldEnable);
+            st = PipaAmpSetMuteLocked(c, !shouldEnable, FALSE);
             if (NT_SUCCESS(st)) {
                 writesDone++;
             }
@@ -1581,6 +1860,27 @@ static NTSTATUS PipaAmpInitializeHardware(_In_ PDEV_CTX c)
     } else {
         c->status.AcfLoaded = 0u;
         st = PipaAmpApplyFallbackSequenceLocked(c, shouldEnable, &writesDone);
+    }
+
+    if (c->status.AcfLoaded != 0u && discCount > 0u) {
+        ULONG pIdx;
+        if (discCount > PIPAAMP_MAX_PROFILES) {
+            discCount = PIPAAMP_MAX_PROFILES;
+        }
+        c->profileCount = discCount;
+        RtlCopyMemory(c->profileIds, discProfiles, discCount * sizeof(ULONG));
+        c->activeProfile = 0u;
+        for (pIdx = 0u; pIdx < discCount; pIdx++) {
+            if (c->profileIds[pIdx] == (ULONG)targetAcfProfId) {
+                c->activeProfile = pIdx;
+                break;
+            }
+        }
+    } else {
+        c->profileCount = 1u;
+        RtlZeroMemory(c->profileIds, sizeof(c->profileIds));
+        c->profileIds[0] = AW_ACF_PROFILE_MUSIC;
+        c->activeProfile = 0u;
     }
 
     c->status.AcfRegCount = writesDone;
@@ -1595,6 +1895,8 @@ static NTSTATUS PipaAmpInitializeHardware(_In_ PDEV_CTX c)
         c->status.Muted = 1u;
     }
 
+    savedActiveProfile = c->activeProfile;
+    savedProfileCount = c->profileCount;
     snap = c->status;
     WdfWaitLockRelease(c->lock);
 
@@ -1603,9 +1905,10 @@ static NTSTATUS PipaAmpInitializeHardware(_In_ PDEV_CTX c)
     }
 
     PipaAmpSaveTelemetryRegistry(c->device, &snap);
-    LOG("init UID=%lu ch=%lu slot=%lu gpio=%lu addr=0x%02lX id=0x%04lX acf=%lu writes=%lu state=%lu vol=0x%03lX rec=%lu sysst=0x%04lX sysint=0x%04lX st=0x%08lX",
+    PipaAmpSaveServiceStatusRegistry(savedActiveProfile, savedProfileCount);
+    LOG("init UID=%lu ch=%lu slot=%lu gpio=%lu addr=0x%02lX id=0x%04lX acf=%lu prof=%lu/%lu writes=%lu state=%lu vol=0x%03lX rec=%lu sysst=0x%04lX sysint=0x%04lX st=0x%08lX",
         snap.Uid, snap.Channel, snap.RxSlot, snap.ResetGpio, snap.I2cAddr,
-        snap.ChipId, snap.AcfLoaded, snap.AcfRegCount, snap.AmpState,
+        snap.ChipId, snap.AcfLoaded, savedActiveProfile, savedProfileCount, snap.AcfRegCount, snap.AmpState,
         snap.CurrentVolAtten, snap.FaultRecoveries,
         snap.SysSt, snap.IntStatus, (ULONG)st);
 
@@ -1654,11 +1957,16 @@ NTSTATUS PipaAmpDeviceAdd(WDFDRIVER drv, PWDFDEVICE_INIT init)
     c = GetCtx(dev);
     c->device = dev;
     c->initVolAtten = AW_SAFE_INIT_VOL_ATTEN;
+    c->minVolAtten = AW_SAFE_INIT_VOL_ATTEN;
     c->activeSysCtrl = AW_SYSCTRL_DEFAULT_ACTIVE;
+    c->activeProfile = 0u;
+    c->profileCount = 1u;
+    c->profileIds[0] = AW_ACF_PROFILE_MUSIC;
     c->status.StructSize = (ULONG)sizeof(PIPAAMP_STATUS);
     c->status.EnableSpeakerAmp = 1u;
     c->status.AmpState = (ULONG)PIPAAMP_STATE_UNINITIALIZED;
     c->status.Muted = 1u;
+    c->status.MinVolAtten = AW_SAFE_INIT_VOL_ATTEN;
 
     WDF_OBJECT_ATTRIBUTES_INIT(&objAttrs);
     objAttrs.ParentObject = dev;
@@ -1863,7 +2171,7 @@ NTSTATUS PipaAmpD0Exit(WDFDEVICE dev, WDF_POWER_DEVICE_STATE targetState)
 
     WdfWaitLockAcquire(c->lock, NULL);
     if (c->hwReady && c->spb != NULL && c->status.AmpState == (ULONG)PIPAAMP_STATE_ACTIVE) {
-        (VOID)PipaAmpSetMuteLocked(c, TRUE);
+        (VOID)PipaAmpSetMuteLocked(c, TRUE, FALSE);
     }
     WdfWaitLockRelease(c->lock);
 
@@ -2036,8 +2344,10 @@ VOID PipaAmpEvtIoDeviceControl(
             st = STATUS_DEVICE_NOT_READY;
         } else if (c->status.ChipId == 0u || c->status.ChipId == 0xFFFFu) {
             st = STATUS_DEVICE_NOT_CONNECTED;
+        } else if (!mute && c->status.EnableSpeakerAmp == 0u) {
+            st = STATUS_ACCESS_DENIED;
         } else {
-            st = PipaAmpSetMuteLocked(c, mute);
+            st = PipaAmpSetMuteLocked(c, mute, TRUE);
         }
         snap = c->status;
         WdfWaitLockRelease(c->lock);
@@ -2061,6 +2371,9 @@ VOID PipaAmpEvtIoDeviceControl(
 
         WdfWaitLockAcquire(c->lock, NULL);
         c->hasRuntimeVol = FALSE;
+        c->hasRuntimeMute = FALSE;
+        c->runtimeMuted = FALSE;
+        c->hasRuntimeProfile = FALSE;
         WdfWaitLockRelease(c->lock);
 
         st = PipaAmpInitializeHardware(c);
@@ -2096,9 +2409,15 @@ VOID PipaAmpEvtIoDeviceControl(
         }
 
         reqVol = *(const ULONG *)inBuf;
-        clampedVol = (reqVol > AW_SYSCTRL2_VOL_MASK) ? AW_SYSCTRL2_VOL_MASK : reqVol;
 
         WdfWaitLockAcquire(c->lock, NULL);
+        clampedVol = reqVol;
+        if (clampedVol < c->minVolAtten) {
+            clampedVol = c->minVolAtten;
+        }
+        if (clampedVol > AW_SYSCTRL2_VOL_MASK) {
+            clampedVol = AW_SYSCTRL2_VOL_MASK;
+        }
         if (!c->hwReady || c->spb == NULL) {
             st = STATUS_DEVICE_NOT_READY;
         } else if (c->status.ChipId == 0u || c->status.ChipId == 0xFFFFu) {
@@ -2117,8 +2436,198 @@ VOID PipaAmpEvtIoDeviceControl(
                 info = sizeof(snap);
             }
         }
-        LOG("IOCTL UID=%lu set_vol req=0x%04lX clamped=0x%04lX cur=0x%04lX st=0x%08lX",
-            snap.Uid, reqVol, clampedVol, snap.CurrentVolAtten, (ULONG)st);
+        LOG("IOCTL UID=%lu set_vol req=0x%04lX min=0x%04lX clamped=0x%04lX cur=0x%04lX st=0x%08lX",
+            snap.Uid, reqVol, snap.MinVolAtten, clampedVol, snap.CurrentVolAtten, (ULONG)st);
+        break;
+    }
+
+    case IOCTL_PIPAAMP_GET_VOLUME: {
+        PVOID outBuf = NULL;
+        size_t outLen = 0;
+        PIPAAMP_VOLUME_STATE volState;
+
+        st = WdfRequestRetrieveOutputBuffer(request, sizeof(PIPAAMP_VOLUME_STATE), &outBuf, &outLen);
+        if (!NT_SUCCESS(st) || outLen < sizeof(PIPAAMP_VOLUME_STATE)) {
+            if (NT_SUCCESS(st)) {
+                st = STATUS_BUFFER_TOO_SMALL;
+            }
+            break;
+        }
+
+        RtlZeroMemory(&volState, sizeof(volState));
+        volState.StructSize = (ULONG)sizeof(PIPAAMP_VOLUME_STATE);
+        volState.MaxVolAtten = PIPAAMP_VOL_MAX_ATTEN;
+
+        WdfWaitLockAcquire(c->lock, NULL);
+        if (c->hwReady && c->spb != NULL && c->status.ChipId != 0u && c->status.ChipId != 0xFFFFu) {
+            (VOID)PipaAmpRefreshRegsLocked(c);
+        }
+        volState.CurrentVolAtten = c->status.CurrentVolAtten;
+        volState.MinVolAtten = c->minVolAtten;
+        volState.Muted = c->status.Muted;
+        volState.EnableSpeakerAmp = c->status.EnableSpeakerAmp;
+        WdfWaitLockRelease(c->lock);
+
+        RtlCopyMemory(outBuf, &volState, sizeof(volState));
+        info = sizeof(volState);
+        st = STATUS_SUCCESS;
+        break;
+    }
+
+    case IOCTL_PIPAAMP_GET_PROFILE: {
+        PVOID outBuf = NULL;
+        size_t outLen = 0;
+        PIPAAMP_PROFILE_STATE profState;
+
+        st = WdfRequestRetrieveOutputBuffer(request, sizeof(PIPAAMP_PROFILE_STATE), &outBuf, &outLen);
+        if (!NT_SUCCESS(st) || outLen < sizeof(PIPAAMP_PROFILE_STATE)) {
+            if (NT_SUCCESS(st)) {
+                st = STATUS_BUFFER_TOO_SMALL;
+            }
+            break;
+        }
+
+        WdfWaitLockAcquire(c->lock, NULL);
+        PipaAmpFillProfileStateLocked(c, &profState);
+        WdfWaitLockRelease(c->lock);
+
+        RtlCopyMemory(outBuf, &profState, sizeof(profState));
+        info = sizeof(profState);
+        st = STATUS_SUCCESS;
+        break;
+    }
+
+    case IOCTL_PIPAAMP_SET_PROFILE: {
+        PVOID inBuf = NULL;
+        PVOID outBuf = NULL;
+        size_t inLen = 0;
+        size_t outLen = 0;
+        ULONG reqProf = 0u;
+        USHORT targetAcfProfId = AW_ACF_PROFILE_MUSIC;
+        ULONG channel = 0u;
+        ULONG i2cAddr = 0u;
+        BOOLEAN acfLoaded = FALSE;
+        AW_ACF_REG_ENTRY *acfRegs = NULL;
+        ULONG acfCount = 0u;
+        ULONG overrideRxSlot;
+        ULONG writesDone = 0u;
+        USHORT acfSysCtrl = AW_SYSCTRL_DEFAULT_ACTIVE;
+        BOOLEAN shouldEnable = FALSE;
+        PIPAAMP_STATUS snap;
+        PIPAAMP_PROFILE_STATE profState;
+
+        st = WdfRequestRetrieveInputBuffer(request, sizeof(ULONG), &inBuf, &inLen);
+        if (!NT_SUCCESS(st) || inLen < sizeof(ULONG)) {
+            if (NT_SUCCESS(st)) {
+                st = STATUS_BUFFER_TOO_SMALL;
+            }
+            break;
+        }
+
+        reqProf = *(const ULONG *)inBuf;
+
+        WdfWaitLockAcquire(c->lock, NULL);
+        if (!c->hwReady || c->spb == NULL) {
+            st = STATUS_DEVICE_NOT_READY;
+        } else if (c->status.ChipId == 0u || c->status.ChipId == 0xFFFFu) {
+            st = STATUS_DEVICE_NOT_CONNECTED;
+        } else if (c->profileCount == 0u || reqProf >= c->profileCount || reqProf >= PIPAAMP_MAX_PROFILES) {
+            st = STATUS_INVALID_PARAMETER;
+        } else {
+            targetAcfProfId = (USHORT)c->profileIds[reqProf];
+            channel = c->status.Channel;
+            i2cAddr = c->status.I2cAddr;
+            acfLoaded = (c->status.AcfLoaded != 0u) ? TRUE : FALSE;
+            st = STATUS_SUCCESS;
+        }
+        WdfWaitLockRelease(c->lock);
+
+        if (!NT_SUCCESS(st)) {
+            break;
+        }
+
+        overrideRxSlot = PipaAmpQueryRegDwordWithFallback(dev, L"OverrideRxSlotFromAcpi", 0u);
+
+        if (acfLoaded) {
+            acfRegs = (AW_ACF_REG_ENTRY *)ExAllocatePool2(
+                POOL_FLAG_NON_PAGED,
+                AW_ACF_MAX_REGS * sizeof(AW_ACF_REG_ENTRY),
+                PIPAAMP_POOL_TAG);
+            if (acfRegs == NULL) {
+                st = STATUS_INSUFFICIENT_RESOURCES;
+                break;
+            }
+            if (!PipaAmpLoadAcfRegsForProfile(
+                    channel, i2cAddr, targetAcfProfId, acfRegs, &acfCount, NULL, NULL) ||
+                acfCount == 0u) {
+                ExFreePoolWithTag(acfRegs, PIPAAMP_POOL_TAG);
+                st = STATUS_DATA_ERROR;
+                break;
+            }
+        }
+
+        WdfWaitLockAcquire(c->lock, NULL);
+        if (!c->hwReady || c->spb == NULL) {
+            st = STATUS_DEVICE_NOT_READY;
+        } else {
+            shouldEnable = (c->status.EnableSpeakerAmp != 0u && !c->userMuted) ? TRUE : FALSE;
+
+            /* Cleanly mute amp before reprogramming EQ/profile registers */
+            (VOID)PipaAmpSetMuteLocked(c, TRUE, FALSE);
+
+            if (acfLoaded && acfRegs != NULL && acfCount > 0u) {
+                st = PipaAmpApplyAcfRegsLocked(
+                    c, acfRegs, acfCount, overrideRxSlot, &acfSysCtrl, &writesDone);
+                if (NT_SUCCESS(st)) {
+                    c->activeSysCtrl = acfSysCtrl;
+                }
+            } else {
+                st = PipaAmpApplyFallbackSequenceLocked(c, FALSE, &writesDone);
+            }
+
+            if (NT_SUCCESS(st)) {
+                c->activeProfile = reqProf;
+                c->hasRuntimeProfile = TRUE;
+                c->status.AcfRegCount = writesDone;
+
+                /* Restore safe volume attenuation (respecting MinVolAtten) before unmuting */
+                if (c->hasRuntimeVol) {
+                    (VOID)PipaAmpSetVolumeLocked(c, c->runtimeVolAtten);
+                }
+
+                /* Restore active/muted state respecting EnableSpeakerAmp and userMuted */
+                st = PipaAmpSetMuteLocked(c, !shouldEnable, FALSE);
+                if (NT_SUCCESS(st)) {
+                    writesDone++;
+                    c->status.AcfRegCount = writesDone;
+                }
+                PipaAmpSleepMs(2u);
+                (VOID)PipaAmpRefreshRegsLocked(c);
+            }
+        }
+        snap = c->status;
+        PipaAmpFillProfileStateLocked(c, &profState);
+        WdfWaitLockRelease(c->lock);
+
+        if (acfRegs != NULL) {
+            ExFreePoolWithTag(acfRegs, PIPAAMP_POOL_TAG);
+        }
+
+        if (NT_SUCCESS(st)) {
+            PipaAmpSaveTelemetryRegistry(dev, &snap);
+            PipaAmpSaveServiceStatusRegistry(profState.ActiveProfile, profState.ProfileCount);
+            if (outputBufferLength >= sizeof(PIPAAMP_PROFILE_STATE)) {
+                if (NT_SUCCESS(WdfRequestRetrieveOutputBuffer(
+                        request, sizeof(PIPAAMP_PROFILE_STATE), &outBuf, &outLen)) &&
+                    outLen >= sizeof(PIPAAMP_PROFILE_STATE)) {
+                    RtlCopyMemory(outBuf, &profState, sizeof(profState));
+                    info = sizeof(profState);
+                }
+            }
+        }
+        LOG("IOCTL UID=%lu set_profile idx=%lu/%lu acfId=%lu vol=0x%03lX muted=%lu st=0x%08lX",
+            snap.Uid, profState.ActiveProfile, profState.ProfileCount, profState.ActiveAcfProfileId,
+            snap.CurrentVolAtten, snap.Muted, (ULONG)st);
         break;
     }
 

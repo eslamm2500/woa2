@@ -142,6 +142,14 @@
 #define BQ_WDT_MAX_POLL_MS          10000u
 #define BQ_CUTBACK_DIE_TEMP_CX10    850L  /* 85.0 C die temperature cutback */
 #define BQ_CUTBACK_VBAT_MV          4450u /* 4.45 V battery voltage cutback */
+#define BQ_CUTBACK_BATT_TEMP_CX10   450L  /* 45.0 C battery temperature cutback */
+#define BQ_TAPER_BATT_TEMP_CX10     420L  /* 42.0 C battery temperature taper */
+#define BQ_TAPER_DIE_TEMP_CX10      650L  /* 65.0 C die temperature taper */
+#define BQ_TAPER_SOC_PCT            80u   /* 80% SoC fast-charge taper */
+#define BQ_TAPER_VBAT_FALLBACK_MV   4300u /* Fallback VBAT taper when FG SoC unavailable */
+#define BQ_TAPER_SOC_OCP_MA         2500u /* Tapered BUS OCP above 80% SoC */
+#define BQ_TAPER_TEMP_OCP_MA        2000u /* Tapered BUS OCP above 42 C batt / 65 C die */
+#define BQ_SOC_UNKNOWN              0xFFFFFFFFu
 
 static const GUID PIPABATT_GUID_DEVINTERFACE = GUID_DEVINTERFACE_PIPA_BATT_INIT;
 
@@ -158,6 +166,7 @@ typedef struct _DEV_CTX {
     volatile LONG pollingActive;
     volatile LONG irqCount;
     BOOLEAN hwReady;
+    BOOLEAN hwInitialized;
     BOOLEAN enableFastChargePump;
     ULONG pollIntervalMs;
     PIPABATT_TELEMETRY telemetry;
@@ -165,6 +174,15 @@ typedef struct _DEV_CTX {
     ULONG lastLoggedFaults;
     ULONG lastLoggedAlerts;
     BOOLEAN hasLoggedTelemetry;
+    ULONG chargeLimitPct;
+    ULONG chargeLimitBypass;
+    BOOLEAN chargeLimitActive;
+    ULONG policyState;
+    ULONG fgSocPct;
+    LONG fgBattTempCx10;
+    BOOLEAN haveFgTelemetry;
+    ULONG secondaryPumpMask;
+    ULONG effectiveBusOcpMa;
 } DEV_CTX, *PDEV_CTX;
 WDF_DECLARE_CONTEXT_TYPE_WITH_NAME(DEV_CTX, GetCtx)
 
@@ -408,6 +426,86 @@ static VOID PipaBattSaveTelemetryRegistry(
     WdfRegistryClose(k);
 }
 
+_IRQL_requires_max_(PASSIVE_LEVEL)
+static BOOLEAN PipaBattReadFgTelemetryRegistry(_Out_ ULONG *socPctOut, _Out_ LONG *tempCx10Out)
+{
+    WDFKEY k = NULL;
+    UNICODE_STRING keyPath;
+    UNICODE_STRING uSoc;
+    UNICODE_STRING uTemp;
+    ULONG socVal = 0u;
+    ULONG tempVal = 0u;
+    BOOLEAN ok = FALSE;
+
+    *socPctOut = BQ_SOC_UNKNOWN;
+    *tempCx10Out = 0L;
+
+    if (KeGetCurrentIrql() != PASSIVE_LEVEL) {
+        return FALSE;
+    }
+
+    RtlInitUnicodeString(&keyPath, L"\\Registry\\Machine\\SYSTEM\\CurrentControlSet\\Services\\pipafg\\Parameters");
+    if (!NT_SUCCESS(WdfRegistryOpenKey(NULL, &keyPath, KEY_READ, WDF_NO_OBJECT_ATTRIBUTES, &k))) {
+        return FALSE;
+    }
+
+    RtlInitUnicodeString(&uSoc, L"FgSocPct");
+    if (NT_SUCCESS(WdfRegistryQueryULong(k, &uSoc, &socVal)) && socVal <= 100u) {
+        *socPctOut = socVal;
+        ok = TRUE;
+    }
+    RtlInitUnicodeString(&uTemp, L"FgTempCx10");
+    if (NT_SUCCESS(WdfRegistryQueryULong(k, &uTemp, &tempVal))) {
+        LONG t = (LONG)tempVal;
+        if (t >= -400L && t <= 1250L) {
+            *tempCx10Out = t;
+        }
+    }
+
+    WdfRegistryClose(k);
+    return ok;
+}
+
+_IRQL_requires_max_(PASSIVE_LEVEL)
+static VOID PipaBattSavePolicyRegistry(
+    _In_ WDFDEVICE dev,
+    _In_ const PIPABATT_CHARGE_STATUS *st
+)
+{
+    WDFKEY k;
+    UNICODE_STRING u;
+
+    if (KeGetCurrentIrql() != PASSIVE_LEVEL) {
+        return;
+    }
+    if (!NT_SUCCESS(WdfDriverOpenParametersRegistryKey(
+            WdfDeviceGetDriver(dev), KEY_WRITE, WDF_NO_OBJECT_ATTRIBUTES, &k))) {
+        return;
+    }
+
+    RtlInitUnicodeString(&u, L"ChargeLimitPct");    (VOID)WdfRegistryAssignULong(k, &u, st->ChargeLimitPct);
+    RtlInitUnicodeString(&u, L"ChargeLimitBypass"); (VOID)WdfRegistryAssignULong(k, &u, st->BypassMode);
+    RtlInitUnicodeString(&u, L"ChargeLimitActive"); (VOID)WdfRegistryAssignULong(k, &u, st->LimitActive);
+    RtlInitUnicodeString(&u, L"ChargePolicyState"); (VOID)WdfRegistryAssignULong(k, &u, st->PolicyState);
+    RtlInitUnicodeString(&u, L"EffectiveBusOcpMa"); (VOID)WdfRegistryAssignULong(k, &u, st->EffectiveBusOcpMa);
+    WdfRegistryClose(k);
+}
+
+static VOID PipaBattFillChargeStatusLocked(_In_ const DEV_CTX *c, _Out_ PPIPABATT_CHARGE_STATUS out)
+{
+    RtlZeroMemory(out, sizeof(*out));
+    out->StructSize = sizeof(PIPABATT_CHARGE_STATUS);
+    out->ChargeLimitPct = c->chargeLimitPct;
+    out->BypassMode = c->chargeLimitBypass;
+    out->LimitActive = c->chargeLimitActive ? 1u : 0u;
+    out->PolicyState = c->policyState;
+    out->SocPct = c->haveFgTelemetry ? c->fgSocPct : BQ_SOC_UNKNOWN;
+    out->BattTempCx10 = c->haveFgTelemetry ? c->fgBattTempCx10 : c->telemetry.DieTempCx10;
+    out->PumpEnabled = c->telemetry.PumpEnabled;
+    out->SecondaryPumpMask = c->secondaryPumpMask;
+    out->EffectiveBusOcpMa = c->effectiveBusOcpMa;
+}
+
 /* Caller holds c->lock at PASSIVE_LEVEL. */
 _IRQL_requires_max_(PASSIVE_LEVEL)
 static NTSTATUS PipaBattProgramLimitsLocked(_In_ PDEV_CTX c, _In_ const PIPABATT_LIMITS *req, _Out_ PPIPABATT_LIMITS applied)
@@ -432,11 +530,26 @@ static NTSTATUS PipaBattProgramLimitsLocked(_In_ PDEV_CTX c, _In_ const PIPABATT
     lim.BusOcpAlarmMa = ClampUlong(lim.BusOcpAlarmMa, BQ_BUS_OCP_ALM_BASE_MA, BQ_BUS_OCP_ALM_MAX_MA);
     lim.DieThermC = ClampUlong(lim.DieThermC, BQ_TDIE_ALM_BASE_C, BQ_TDIE_ALM_MAX_C);
 
+    /* Quantize fault thresholds first and keep alarm thresholds <= fault thresholds */
     batOvpCode = (UCHAR)((lim.BatOvpMv - BQ_BAT_OVP_BASE_MV) / BQ_BAT_OVP_STEP_MV);
+    lim.BatOvpMv = BQ_BAT_OVP_BASE_MV + ((ULONG)batOvpCode * BQ_BAT_OVP_STEP_MV);
+    if (lim.BatOvpAlarmMv > lim.BatOvpMv) {
+        lim.BatOvpAlarmMv = lim.BatOvpMv;
+    }
     batOvpAlmCode = (UCHAR)((lim.BatOvpAlarmMv - BQ_BAT_OVP_BASE_MV) / BQ_BAT_OVP_STEP_MV);
+
     busOvpCode = (UCHAR)((lim.BusOvpMv - BQ_BUS_OVP_BASE_MV) / BQ_BUS_OVP_STEP_MV);
+    lim.BusOvpMv = BQ_BUS_OVP_BASE_MV + ((ULONG)busOvpCode * BQ_BUS_OVP_STEP_MV);
+    if (lim.BusOvpAlarmMv > lim.BusOvpMv) {
+        lim.BusOvpAlarmMv = lim.BusOvpMv;
+    }
     busOvpAlmCode = (UCHAR)((lim.BusOvpAlarmMv - BQ_BUS_OVP_BASE_MV) / BQ_BUS_OVP_STEP_MV);
+
     busOcpCode = (UCHAR)((lim.BusOcpMa - BQ_BUS_OCP_BASE_MA) / BQ_BUS_OCP_STEP_MA);
+    lim.BusOcpMa = BQ_BUS_OCP_BASE_MA + ((ULONG)busOcpCode * BQ_BUS_OCP_STEP_MA);
+    if (lim.BusOcpAlarmMa > lim.BusOcpMa) {
+        lim.BusOcpAlarmMa = lim.BusOcpMa;
+    }
     busOcpAlmCode = (UCHAR)((lim.BusOcpAlarmMa - BQ_BUS_OCP_ALM_BASE_MA) / BQ_BUS_OCP_ALM_STEP_MA);
     tdieCode = (UCHAR)((lim.DieThermC - BQ_TDIE_ALM_BASE_C) * 2u);
 
@@ -449,11 +562,8 @@ static NTSTATUS PipaBattProgramLimitsLocked(_In_ PDEV_CTX c, _In_ const PIPABATT
     }
 
     /* Update applied copy with exact quantized values */
-    lim.BatOvpMv = BQ_BAT_OVP_BASE_MV + ((ULONG)batOvpCode * BQ_BAT_OVP_STEP_MV);
     lim.BatOvpAlarmMv = BQ_BAT_OVP_BASE_MV + ((ULONG)batOvpAlmCode * BQ_BAT_OVP_STEP_MV);
-    lim.BusOvpMv = BQ_BUS_OVP_BASE_MV + ((ULONG)busOvpCode * BQ_BUS_OVP_STEP_MV);
     lim.BusOvpAlarmMv = BQ_BUS_OVP_BASE_MV + ((ULONG)busOvpAlmCode * BQ_BUS_OVP_STEP_MV);
-    lim.BusOcpMa = BQ_BUS_OCP_BASE_MA + ((ULONG)busOcpCode * BQ_BUS_OCP_STEP_MA);
     lim.BusOcpAlarmMa = BQ_BUS_OCP_ALM_BASE_MA + ((ULONG)busOcpAlmCode * BQ_BUS_OCP_ALM_STEP_MA);
     lim.DieThermC = BQ_TDIE_ALM_BASE_C + ((ULONG)tdieCode / 2u);
 
@@ -588,6 +698,27 @@ static NTSTATUS PipaBattSetPumpLocked(_In_ PDEV_CTX c, _In_ BOOLEAN enable)
     return STATUS_SUCCESS;
 }
 
+/* Forward declaration for init pre-enable safety check. */
+_IRQL_requires_max_(PASSIVE_LEVEL)
+static NTSTATUS PipaBattRefreshTelemetryLocked(_In_ PDEV_CTX c);
+
+/* Caller holds c->lock at PASSIVE_LEVEL. */
+static BOOLEAN PipaBattIsSafeToPumpLocked(_In_ const DEV_CTX *c)
+{
+    if (c->telemetry.DieTempCx10 >= BQ_CUTBACK_DIE_TEMP_CX10) {
+        return FALSE;
+    }
+    if (c->telemetry.VbatMv >= BQ_CUTBACK_VBAT_MV) {
+        return FALSE;
+    }
+    /* Active hardware fault in FLT_STAT (0x10) or AC_OVP_STAT (0x05 bit 7) */
+    if ((c->telemetry.FaultFlags & 0xFFu) != 0u ||
+        ((c->telemetry.AlertFlags >> 16) & 0x80u) != 0u) {
+        return FALSE;
+    }
+    return TRUE;
+}
+
 /* Caller holds c->lock at PASSIVE_LEVEL. */
 _IRQL_requires_max_(PASSIVE_LEVEL)
 static NTSTATUS PipaBattInitHardwareLocked(_In_ PDEV_CTX c)
@@ -595,8 +726,11 @@ static NTSTATUS PipaBattInitHardwareLocked(_In_ PDEV_CTX c)
     UCHAR partRaw = 0;
     UCHAR partNibble;
     NTSTATUS st;
+    NTSTATUS telSt;
     PIPABATT_LIMITS desired;
     PIPABATT_LIMITS applied;
+
+    c->hwInitialized = FALSE;
 
     st = PipaBattReadReg(c, BQ_REG_PART_INFO, &partRaw);
     if (!NT_SUCCESS(st)) {
@@ -622,7 +756,7 @@ static NTSTATUS PipaBattInitHardwareLocked(_In_ PDEV_CTX c)
     /* Ensure CHG_EN is cleared and reset registers to a clean baseline on D0 init */
     st = PipaBattWriteReg(c, BQ_REG_CONTROL, BQ_CTL_REG_RST);
     if (NT_SUCCESS(st)) {
-        PipaBattSleepMs(2);
+        PipaBattSleepMs(5);
     }
     (VOID)PipaBattSetPumpLocked(c, FALSE);
 
@@ -635,6 +769,7 @@ static NTSTATUS PipaBattInitHardwareLocked(_In_ PDEV_CTX c)
         return st;
     }
     c->telemetry.Limits = applied;
+    c->effectiveBusOcpMa = applied.BusOcpMa;
 
     /* Mask continuous ADC_DONE IRQ so GpioInt 68 only fires on alarms/faults */
     st = PipaBattWriteReg(c, BQ_REG_INT_MASK, BQ_INT_MASK_ADC_DONE);
@@ -660,8 +795,25 @@ static NTSTATUS PipaBattInitHardwareLocked(_In_ PDEV_CTX c)
         return st;
     }
 
-    /* Safe-by-default: only enable fast-charge pump if EnableFastChargePump = 1 */
-    st = PipaBattSetPumpLocked(c, c->enableFastChargePump);
+    /* Allow first ADC conversion cycle to settle before evaluating safety pre-checks */
+    PipaBattSleepMs(15);
+    telSt = PipaBattRefreshTelemetryLocked(c);
+
+    /* Safe-by-default: only enable fast-charge pump if opted in AND live telemetry passes safety gates */
+    if (c->enableFastChargePump) {
+        if (NT_SUCCESS(telSt) && PipaBattIsSafeToPumpLocked(c)) {
+            st = PipaBattSetPumpLocked(c, TRUE);
+        } else {
+            st = PipaBattSetPumpLocked(c, FALSE);
+            LOG("init: fast-charge pump deferred by safety gate (telSt=0x%08X vbat=%lu tdie=%ld flt=0x%06X alt=0x%06X)",
+                telSt, c->telemetry.VbatMv, c->telemetry.DieTempCx10,
+                c->telemetry.FaultFlags, c->telemetry.AlertFlags);
+        }
+    } else {
+        st = PipaBattSetPumpLocked(c, FALSE);
+    }
+
+    c->hwInitialized = TRUE;
     c->telemetry.LastI2cStatus = (ULONG)st;
 
     LOG("init chip=%ws part=0x%02X sc8551=%lu pump=%lu busOvp=%lu busOcp=%lu batOvp=%lu st=0x%08X",
@@ -755,14 +907,15 @@ static BOOLEAN PipaBattCheckPumpCutbackLocked(_In_ PDEV_CTX c)
         return FALSE;
     }
 
-    if (c->telemetry.DieTempCx10 >= BQ_CUTBACK_DIE_TEMP_CX10 ||
-        c->telemetry.VbatMv >= BQ_CUTBACK_VBAT_MV) {
+    if (!PipaBattIsSafeToPumpLocked(c)) {
         cutSt = PipaBattSetPumpLocked(c, FALSE);
         tdieAbs = (c->telemetry.DieTempCx10 < 0) ? -c->telemetry.DieTempCx10 : c->telemetry.DieTempCx10;
-        LOG("SAFETY CUTBACK: disabling pump (DieTemp=%ld.%ld C Vbat=%lu mV) st=0x%08X",
+        LOG("SAFETY CUTBACK: disabling pump (DieTemp=%ld.%ld C Vbat=%lu mV flt=0x%06X alt=0x%06X) st=0x%08X",
             c->telemetry.DieTempCx10 / 10L,
             tdieAbs % 10L,
             c->telemetry.VbatMv,
+            c->telemetry.FaultFlags,
+            c->telemetry.AlertFlags,
             cutSt);
         c->telemetry.LastI2cStatus = (ULONG)cutSt;
         return TRUE;
@@ -771,29 +924,146 @@ static BOOLEAN PipaBattCheckPumpCutbackLocked(_In_ PDEV_CTX c)
     return FALSE;
 }
 
+/* Caller holds c->lock at PASSIVE_LEVEL. Applies SoC/temperature taper curve and 80% Charge Limit. */
 _IRQL_requires_max_(PASSIVE_LEVEL)
-static NTSTATUS PipaBattPollOnce(_In_ PDEV_CTX c)
+static VOID PipaBattApplyPolicyLocked(_In_ PDEV_CTX c)
+{
+    ULONG targetOcp;
+    ULONG newPolicy = PIPABATT_POLICY_NORMAL;
+    UCHAR busOcpCode;
+
+    /* Evaluate ChargeLimitPct with 3% hysteresis when FG SoC is available */
+    if (c->chargeLimitPct >= PIPABATT_CHARGE_LIMIT_MIN_PCT &&
+        c->chargeLimitPct < PIPABATT_CHARGE_LIMIT_MAX_PCT &&
+        c->haveFgTelemetry) {
+        if (!c->chargeLimitActive && c->fgSocPct >= c->chargeLimitPct) {
+            c->chargeLimitActive = TRUE;
+        } else if (c->chargeLimitActive &&
+                   (c->fgSocPct + PIPABATT_CHARGE_LIMIT_HYST_PCT) <= c->chargeLimitPct) {
+            c->chargeLimitActive = FALSE;
+        }
+    } else {
+        c->chargeLimitActive = FALSE;
+    }
+
+    /* 1. Hard safety cutback (die >= 85 C, Vbat >= 4.45 V, batt >= 45 C, or active HW fault) */
+    if (!PipaBattIsSafeToPumpLocked(c) ||
+        (c->haveFgTelemetry && c->fgBattTempCx10 >= BQ_CUTBACK_BATT_TEMP_CX10)) {
+        newPolicy = PIPABATT_POLICY_SAFETY_CUTBACK;
+        if (c->telemetry.PumpEnabled != 0u) {
+            (VOID)PipaBattSetPumpLocked(c, FALSE);
+            LOG("POLICY SAFETY CUTBACK: vbat=%lu tdie=%ld tbatt=%ld flt=0x%06X",
+                c->telemetry.VbatMv, c->telemetry.DieTempCx10,
+                c->haveFgTelemetry ? c->fgBattTempCx10 : 0L, c->telemetry.FaultFlags);
+        }
+        c->policyState = newPolicy;
+        return;
+    }
+
+    /* 2. Charge Limit hold/bypass mode */
+    if (c->chargeLimitActive && c->chargeLimitBypass != 0u) {
+        newPolicy = PIPABATT_POLICY_LIMIT_HOLD;
+        if (c->telemetry.PumpEnabled != 0u) {
+            (VOID)PipaBattSetPumpLocked(c, FALSE);
+            LOG("POLICY CHARGE LIMIT HOLD: soc=%lu%% >= limit=%lu%% (pump paused)",
+                c->fgSocPct, c->chargeLimitPct);
+        }
+        c->policyState = newPolicy;
+        return;
+    }
+
+    /* 3. Automated temperature + SoC taper curve on BUS_OCP */
+    targetOcp = c->telemetry.Limits.BusOcpMa;
+    if ((c->haveFgTelemetry && c->fgBattTempCx10 >= BQ_TAPER_BATT_TEMP_CX10) ||
+        c->telemetry.DieTempCx10 >= BQ_TAPER_DIE_TEMP_CX10) {
+        newPolicy = PIPABATT_POLICY_TAPER_TEMP;
+        if (targetOcp > BQ_TAPER_TEMP_OCP_MA) {
+            targetOcp = BQ_TAPER_TEMP_OCP_MA;
+        }
+    } else if ((c->haveFgTelemetry && c->fgSocPct >= BQ_TAPER_SOC_PCT) ||
+               (!c->haveFgTelemetry && c->telemetry.VbatMv >= BQ_TAPER_VBAT_FALLBACK_MV) ||
+               c->chargeLimitActive) {
+        newPolicy = PIPABATT_POLICY_TAPER_SOC;
+        if (targetOcp > BQ_TAPER_SOC_OCP_MA) {
+            targetOcp = BQ_TAPER_SOC_OCP_MA;
+        }
+    } else {
+        newPolicy = PIPABATT_POLICY_NORMAL;
+    }
+
+    targetOcp = ClampUlong(targetOcp, BQ_BUS_OCP_BASE_MA, BQ_BUS_OCP_MAX_MA);
+    busOcpCode = (UCHAR)((targetOcp - BQ_BUS_OCP_BASE_MA) / BQ_BUS_OCP_STEP_MA);
+    targetOcp = BQ_BUS_OCP_BASE_MA + ((ULONG)busOcpCode * BQ_BUS_OCP_STEP_MA);
+
+    if (c->hwInitialized && c->hwReady && c->spb && targetOcp != c->effectiveBusOcpMa) {
+        if (NT_SUCCESS(PipaBattWriteReg(c, BQ_REG_BUS_OCP, (UCHAR)(busOcpCode & BQ_BUS_OCP_MASK)))) {
+            c->effectiveBusOcpMa = targetOcp;
+        }
+    }
+    c->policyState = newPolicy;
+}
+
+_IRQL_requires_max_(PASSIVE_LEVEL)
+static NTSTATUS PipaBattPollOnce(_In_ PDEV_CTX c, _Out_opt_ ULONG *pollMsOut)
 {
     NTSTATUS st;
     PIPABATT_TELEMETRY snap;
+    PIPABATT_CHARGE_STATUS polSnap;
     WCHAR chipCopy[16];
+    ULONG pollMs = 0u;
+    ULONG fgSoc = BQ_SOC_UNKNOWN;
+    LONG fgTemp = 0L;
+    BOOLEAN haveFg;
+
+    haveFg = PipaBattReadFgTelemetryRegistry(&fgSoc, &fgTemp);
 
     WdfWaitLockAcquire(c->lock, NULL);
+    if (haveFg) {
+        c->fgSocPct = fgSoc;
+        c->fgBattTempCx10 = fgTemp;
+        c->haveFgTelemetry = TRUE;
+    }
+    pollMs = c->pollIntervalMs;
     if (!c->hwReady || !c->spb) {
         WdfWaitLockRelease(c->lock);
+        if (pollMsOut != NULL) {
+            *pollMsOut = pollMs;
+        }
         return STATUS_DEVICE_NOT_READY;
     }
-    st = PipaBattRefreshTelemetryLocked(c);
-    if (NT_SUCCESS(st) && c->telemetry.PumpEnabled != 0u) {
-        if (!PipaBattCheckPumpCutbackLocked(c)) {
-            (VOID)PipaBattKickWatchdogLocked(c);
+    if (!c->hwInitialized) {
+        st = PipaBattInitHardwareLocked(c);
+        if (!NT_SUCCESS(st)) {
+            snap = c->telemetry;
+            RtlCopyMemory(chipCopy, c->chipName, sizeof(chipCopy));
+            WdfWaitLockRelease(c->lock);
+            if (pollMsOut != NULL) {
+                *pollMsOut = pollMs;
+            }
+            PipaBattSaveTelemetryRegistry(c->device, &snap, chipCopy);
+            return st;
         }
     }
+    st = PipaBattRefreshTelemetryLocked(c);
+    if (NT_SUCCESS(st)) {
+        PipaBattApplyPolicyLocked(c);
+        if (c->telemetry.PumpEnabled != 0u) {
+            if (!PipaBattCheckPumpCutbackLocked(c)) {
+                (VOID)PipaBattKickWatchdogLocked(c);
+            }
+        }
+    }
+    pollMs = c->pollIntervalMs;
     snap = c->telemetry;
+    PipaBattFillChargeStatusLocked(c, &polSnap);
     RtlCopyMemory(chipCopy, c->chipName, sizeof(chipCopy));
     WdfWaitLockRelease(c->lock);
 
+    if (pollMsOut != NULL) {
+        *pollMsOut = pollMs;
+    }
     PipaBattSaveTelemetryRegistry(c->device, &snap, chipCopy);
+    PipaBattSavePolicyRegistry(c->device, &polSnap);
     return st;
 }
 
@@ -1000,11 +1270,37 @@ NTSTATUS PipaBattPrepare(WDFDEVICE dev, WDFCMRESLIST raw, WDFCMRESLIST xl)
         }
     }
 
-    WdfWaitLockAcquire(c->lock, NULL);
-    c->enableFastChargePump = (enablePump != 0u) ? TRUE : FALSE;
-    c->pollIntervalMs = pollMs;
-    c->hwReady = TRUE;
-    WdfWaitLockRelease(c->lock);
+    {
+        ULONG limitPct = 0u;
+        ULONG limitBypass = 1u;
+        ULONG secMask = 0u;
+        WDFKEY svcKey = NULL;
+        UNICODE_STRING uName;
+
+        if (NT_SUCCESS(WdfDriverOpenParametersRegistryKey(
+                WdfDeviceGetDriver(dev), KEY_READ, WDF_NO_OBJECT_ATTRIBUTES, &svcKey))) {
+            RtlInitUnicodeString(&uName, L"ChargeLimitPct");
+            (VOID)WdfRegistryQueryULong(svcKey, &uName, &limitPct);
+            RtlInitUnicodeString(&uName, L"ChargeLimitBypass");
+            (VOID)WdfRegistryQueryULong(svcKey, &uName, &limitBypass);
+            RtlInitUnicodeString(&uName, L"SecondaryPumpMask");
+            (VOID)WdfRegistryQueryULong(svcKey, &uName, &secMask);
+            WdfRegistryClose(svcKey);
+        }
+        if (limitPct != 0u && (limitPct < PIPABATT_CHARGE_LIMIT_MIN_PCT || limitPct > PIPABATT_CHARGE_LIMIT_MAX_PCT)) {
+            limitPct = ClampUlong(limitPct, PIPABATT_CHARGE_LIMIT_MIN_PCT, PIPABATT_CHARGE_LIMIT_MAX_PCT);
+        }
+
+        WdfWaitLockAcquire(c->lock, NULL);
+        c->enableFastChargePump = (enablePump != 0u) ? TRUE : FALSE;
+        c->pollIntervalMs = pollMs;
+        c->chargeLimitPct = limitPct;
+        c->chargeLimitBypass = (limitBypass != 0u) ? 1u : 0u;
+        c->secondaryPumpMask = (secMask & (PIPABATT_SECPUMP_SMB1390_10 | PIPABATT_SECPUMP_SMB1390_18 | PIPABATT_SECPUMP_HL6111R_25));
+        c->effectiveBusOcpMa = c->telemetry.Limits.BusOcpMa;
+        c->hwReady = TRUE;
+        WdfWaitLockRelease(c->lock);
+    }
 
     return STATUS_SUCCESS;
 }
@@ -1024,6 +1320,7 @@ NTSTATUS PipaBattRelease(WDFDEVICE dev, WDFCMRESLIST xl)
 
     WdfWaitLockAcquire(c->lock, NULL);
     c->hwReady = FALSE;
+    c->hwInitialized = FALSE;
     spb = c->spb;
     c->spb = NULL;
     WdfWaitLockRelease(c->lock);
@@ -1041,19 +1338,12 @@ NTSTATUS PipaBattD0Entry(WDFDEVICE dev, WDF_POWER_DEVICE_STATE prev)
     PDEV_CTX c = GetCtx(dev);
     PIPABATT_TELEMETRY snap;
     WCHAR chipCopy[16];
-    NTSTATUS initSt;
     ULONG pollMs;
 
     UNREFERENCED_PARAMETER(prev);
 
     WdfWaitLockAcquire(c->lock, NULL);
-    initSt = PipaBattInitHardwareLocked(c);
-    if (NT_SUCCESS(initSt)) {
-        PipaBattSleepMs(15); /* allow first ADC conversion cycle to settle */
-        if (NT_SUCCESS(PipaBattRefreshTelemetryLocked(c)) && c->telemetry.PumpEnabled != 0u) {
-            (VOID)PipaBattCheckPumpCutbackLocked(c);
-        }
-    }
+    (VOID)PipaBattInitHardwareLocked(c);
     snap = c->telemetry;
     pollMs = c->pollIntervalMs;
     RtlCopyMemory(chipCopy, c->chipName, sizeof(chipCopy));
@@ -1082,9 +1372,14 @@ NTSTATUS PipaBattD0Exit(WDFDEVICE dev, WDF_POWER_DEVICE_STATE targetState)
     (VOID)WdfTimerStop(c->pollTimer, TRUE);
 
     WdfWaitLockAcquire(c->lock, NULL);
-    if (c->hwReady && c->spb && c->telemetry.PumpEnabled != 0) {
-        (VOID)PipaBattSetPumpLocked(c, FALSE);
+    if (c->hwReady && c->spb) {
+        if (c->telemetry.PumpEnabled != 0) {
+            (VOID)PipaBattSetPumpLocked(c, FALSE);
+        }
+        /* Stop continuous ADC conversions in D3/S0ix to save power; re-enabled on D0Entry */
+        (VOID)PipaBattWriteReg(c, BQ_REG_ADC_CTRL, 0x00u);
     }
+    c->hwInitialized = FALSE;
     WdfWaitLockRelease(c->lock);
 
     return STATUS_SUCCESS;
@@ -1110,7 +1405,7 @@ VOID PipaBattEvtInterruptWorkItem(WDFINTERRUPT Interrupt, WDFOBJECT AssociatedOb
 
     UNREFERENCED_PARAMETER(AssociatedObject);
 
-    (VOID)PipaBattPollOnce(c);
+    (VOID)PipaBattPollOnce(c, NULL);
 }
 
 _Use_decl_annotations_
@@ -1127,11 +1422,12 @@ _Use_decl_annotations_
 VOID PipaBattPollWorkItem(WDFWORKITEM WorkItem)
 {
     PDEV_CTX c = GetCtx((WDFDEVICE)WdfWorkItemGetParentObject(WorkItem));
+    ULONG pollMs = 0u;
 
-    (VOID)PipaBattPollOnce(c);
+    (VOID)PipaBattPollOnce(c, &pollMs);
 
-    if (InterlockedCompareExchange(&c->pollingActive, 0, 0) != 0 && c->pollIntervalMs > 0) {
-        (VOID)WdfTimerStart(c->pollTimer, WDF_REL_TIMEOUT_IN_MS(c->pollIntervalMs));
+    if (InterlockedCompareExchange(&c->pollingActive, 0, 0) != 0 && pollMs > 0u) {
+        (VOID)WdfTimerStart(c->pollTimer, WDF_REL_TIMEOUT_IN_MS(pollMs));
     }
 }
 
@@ -1173,7 +1469,12 @@ VOID PipaBattEvtIoDeviceControl(
             st = STATUS_DEVICE_NOT_READY;
             break;
         }
-        (VOID)PipaBattRefreshTelemetryLocked(c);
+        if (!c->hwInitialized) {
+            (VOID)PipaBattInitHardwareLocked(c);
+        }
+        if (NT_SUCCESS(PipaBattRefreshTelemetryLocked(c)) && c->telemetry.PumpEnabled != 0u) {
+            (VOID)PipaBattCheckPumpCutbackLocked(c);
+        }
         snap = c->telemetry;
         RtlCopyMemory(chipCopy, c->chipName, sizeof(chipCopy));
         WdfWaitLockRelease(c->lock);
@@ -1261,10 +1562,37 @@ VOID PipaBattEvtIoDeviceControl(
             st = STATUS_DEVICE_NOT_READY;
             break;
         }
-        st = PipaBattSetPumpLocked(c, enable);
+        if (!c->hwInitialized) {
+            st = PipaBattInitHardwareLocked(c);
+            if (!NT_SUCCESS(st)) {
+                snap = c->telemetry;
+                RtlCopyMemory(chipCopy, c->chipName, sizeof(chipCopy));
+                WdfWaitLockRelease(c->lock);
+                PipaBattSaveTelemetryRegistry(dev, &snap, chipCopy);
+                break;
+            }
+        }
+        if (enable) {
+            /* Pre-check live telemetry before toggling CHG_EN so we never pulse into a fault/hot/full battery */
+            st = PipaBattRefreshTelemetryLocked(c);
+            if (NT_SUCCESS(st)) {
+                if (!PipaBattIsSafeToPumpLocked(c)) {
+                    LOG("IOCTL set pump=1 blocked by safety gate (vbat=%lu tdie=%ld flt=0x%06X alt=0x%06X)",
+                        c->telemetry.VbatMv, c->telemetry.DieTempCx10,
+                        c->telemetry.FaultFlags, c->telemetry.AlertFlags);
+                    st = STATUS_DEVICE_BUSY;
+                } else {
+                    st = PipaBattSetPumpLocked(c, TRUE);
+                }
+            }
+        } else {
+            st = PipaBattSetPumpLocked(c, FALSE);
+        }
         if (NT_SUCCESS(st)) {
             if (NT_SUCCESS(PipaBattRefreshTelemetryLocked(c)) && enable) {
-                (VOID)PipaBattCheckPumpCutbackLocked(c);
+                if (PipaBattCheckPumpCutbackLocked(c)) {
+                    st = STATUS_DEVICE_BUSY;
+                }
             }
             if (c->telemetry.PumpEnabled != 0u) {
                 if (c->pollIntervalMs == 0u) {
@@ -1279,7 +1607,9 @@ VOID PipaBattEvtIoDeviceControl(
         RtlCopyMemory(chipCopy, c->chipName, sizeof(chipCopy));
         WdfWaitLockRelease(c->lock);
 
-        if (startTimerMs > 0u && InterlockedCompareExchange(&c->pollingActive, 1, 0) == 0) {
+        if (startTimerMs > 0u) {
+            /* Always restart timer so a longer monitor-only interval is immediately shortened for the 30s WDT */
+            (VOID)InterlockedExchange(&c->pollingActive, 1);
             (VOID)WdfTimerStart(c->pollTimer, WDF_REL_TIMEOUT_IN_MS(startTimerMs));
         }
 
@@ -1319,9 +1649,12 @@ VOID PipaBattEvtIoDeviceControl(
             st = PipaBattProgramLimitsLocked(c, &reqLim, &applied);
             if (NT_SUCCESS(st)) {
                 c->telemetry.Limits = applied;
-            }
-            if (wasEnabled) {
-                (VOID)PipaBattSetPumpLocked(c, TRUE);
+    c->effectiveBusOcpMa = applied.BusOcpMa;
+                if (wasEnabled &&
+                    NT_SUCCESS(PipaBattRefreshTelemetryLocked(c)) &&
+                    PipaBattIsSafeToPumpLocked(c)) {
+                    (VOID)PipaBattSetPumpLocked(c, TRUE);
+                }
             }
         }
         WdfWaitLockRelease(c->lock);
@@ -1333,6 +1666,108 @@ VOID PipaBattEvtIoDeviceControl(
                 info = sizeof(PIPABATT_LIMITS);
             }
         }
+        break;
+    }
+
+    case IOCTL_PIPABATT_SET_CHARGE_LIMIT: {
+        PVOID inBuf = NULL;
+        PVOID outBuf = NULL;
+        size_t inLen = 0;
+        size_t outLen = 0;
+        ULONG reqLimit = 0u;
+        ULONG reqBypass = 1u;
+        PIPABATT_CHARGE_STATUS polSnap;
+        ULONG fgSoc = BQ_SOC_UNKNOWN;
+        LONG fgTemp = 0L;
+        BOOLEAN haveFg;
+
+        st = WdfRequestRetrieveInputBuffer(request, sizeof(ULONG), &inBuf, &inLen);
+        if (!NT_SUCCESS(st) || inLen < sizeof(ULONG)) {
+            if (NT_SUCCESS(st)) {
+                st = STATUS_BUFFER_TOO_SMALL;
+            }
+            break;
+        }
+        if (inLen >= sizeof(PIPABATT_CHARGE_LIMIT_REQ)) {
+            const PIPABATT_CHARGE_LIMIT_REQ *req = (const PIPABATT_CHARGE_LIMIT_REQ *)inBuf;
+            reqLimit = req->LimitPct;
+            reqBypass = (req->BypassMode != 0u) ? 1u : 0u;
+        } else {
+            reqLimit = *(const ULONG *)inBuf;
+            reqBypass = 1u;
+        }
+
+        if (reqLimit != PIPABATT_CHARGE_LIMIT_DISABLED &&
+            (reqLimit < PIPABATT_CHARGE_LIMIT_MIN_PCT || reqLimit > PIPABATT_CHARGE_LIMIT_MAX_PCT)) {
+            st = STATUS_INVALID_PARAMETER;
+            break;
+        }
+
+        haveFg = PipaBattReadFgTelemetryRegistry(&fgSoc, &fgTemp);
+
+        WdfWaitLockAcquire(c->lock, NULL);
+        if (haveFg) {
+            c->fgSocPct = fgSoc;
+            c->fgBattTempCx10 = fgTemp;
+            c->haveFgTelemetry = TRUE;
+        }
+        c->chargeLimitPct = reqLimit;
+        c->chargeLimitBypass = reqBypass;
+        if (reqLimit == PIPABATT_CHARGE_LIMIT_DISABLED || reqLimit == PIPABATT_CHARGE_LIMIT_MAX_PCT) {
+            c->chargeLimitActive = FALSE;
+        }
+        if (c->hwReady && c->spb && c->hwInitialized) {
+            (VOID)PipaBattRefreshTelemetryLocked(c);
+        }
+        PipaBattApplyPolicyLocked(c);
+        PipaBattFillChargeStatusLocked(c, &polSnap);
+        WdfWaitLockRelease(c->lock);
+
+        PipaBattSavePolicyRegistry(dev, &polSnap);
+
+        if (outputBufferLength >= sizeof(PIPABATT_CHARGE_STATUS)) {
+            if (NT_SUCCESS(WdfRequestRetrieveOutputBuffer(request, sizeof(PIPABATT_CHARGE_STATUS), &outBuf, &outLen)) &&
+                outLen >= sizeof(PIPABATT_CHARGE_STATUS)) {
+                RtlCopyMemory(outBuf, &polSnap, sizeof(polSnap));
+                info = sizeof(polSnap);
+            }
+        }
+        LOG("IOCTL set chargeLimit=%lu%% bypass=%lu active=%lu policy=%lu",
+            polSnap.ChargeLimitPct, polSnap.BypassMode, polSnap.LimitActive, polSnap.PolicyState);
+        st = STATUS_SUCCESS;
+        break;
+    }
+
+    case IOCTL_PIPABATT_GET_STATUS: {
+        PVOID outBuf = NULL;
+        size_t outLen = 0;
+        PIPABATT_CHARGE_STATUS polSnap;
+        ULONG fgSoc = BQ_SOC_UNKNOWN;
+        LONG fgTemp = 0L;
+        BOOLEAN haveFg;
+
+        st = WdfRequestRetrieveOutputBuffer(request, sizeof(PIPABATT_CHARGE_STATUS), &outBuf, &outLen);
+        if (!NT_SUCCESS(st) || outLen < sizeof(PIPABATT_CHARGE_STATUS)) {
+            if (NT_SUCCESS(st)) {
+                st = STATUS_BUFFER_TOO_SMALL;
+            }
+            break;
+        }
+
+        haveFg = PipaBattReadFgTelemetryRegistry(&fgSoc, &fgTemp);
+
+        WdfWaitLockAcquire(c->lock, NULL);
+        if (haveFg) {
+            c->fgSocPct = fgSoc;
+            c->fgBattTempCx10 = fgTemp;
+            c->haveFgTelemetry = TRUE;
+        }
+        PipaBattFillChargeStatusLocked(c, &polSnap);
+        WdfWaitLockRelease(c->lock);
+
+        RtlCopyMemory(outBuf, &polSnap, sizeof(polSnap));
+        info = sizeof(polSnap);
+        st = STATUS_SUCCESS;
         break;
     }
 

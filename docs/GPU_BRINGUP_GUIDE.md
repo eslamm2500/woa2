@@ -69,11 +69,12 @@ What [`scripts/prepare_pipa_gpu_driver.py`](../scripts/prepare_pipa_gpu_driver.p
    - `pipa_firmware/video/venus.mdt` (+ `.b00..b19`) -> `staged_drivers/qcdx8250_pipa/qcvss8250.mbn`.
 2. Copies the graphics driver from `kona_bsp/Drivers/Graphics/DXKM` into `staged_drivers/qcdx8250_pipa/`, backing up the original `.mbn` files in `staged_drivers/kona_orig_mbn/`.
 3. Generates inside `staged_drivers/qcdx8250_pipa/` only:
-   - `pipa_panel_gop_handoff.reg`: Xiaomi Pad 6 panel geometry/refresh settings (`1800x2880` Dual-DSI 60/120/144 Hz) and `GpuDisplayKeepOn=1`.
+   - `pipa_panel_gop_handoff.reg`: Xiaomi Pad 6 panel geometry/refresh settings (`1800x2880` Dual-DSI 4-lane DSC 1.1, `60/120/144 Hz` DFPS, `MPORotationSupported=1`, `EnableIndependentFlip=1`, `DisableVideo=0`, `allowDrmAbove1080p=1`, `Miniport\BACKLIGHT\BacklightType=0` for external KTZ8866 I2C backlight, `DisableExternal=1` for Stage 5a — switch to `0` when testing USB-C DP Alt-Mode) and `GpuDisplayKeepOn=1`.
    - `resign_qcdx8250_win.ps1`: Windows script to regenerate `qcdx8250.cat` with `Inf2Cat.exe` and test-sign it via `signtool.exe` using `pipa_test_cert.pfx` (**mandatory** because replacing `.mbn` firmware invalidates the original catalog hash).
-4. Copies the 8 `_DEP` dependency driver folders from `kona_bsp/Drivers/` into `staged_drivers/gpu_deps_pipa/`:
-   - `SOC/TrEE`, `SOC/System/CacheController`, `SOC/HexagonLoader`, `SOC/SMMU`, `SOC/IOMMU`, `SOC/ResetPower/ResetProtectionEnabler`, `SOC/System/SCM`, `Subsystems/CombinedSubsystem`.
-5. Copies `pipa_firmware/gpu/a650_zap.{mdt,b00,b01,b02}` into `staged_drivers/gpu_zap_fw/` so both Windows (`phase11_gpu_stack.ps1`) and Linux (`stage_drivers_offline.py`) stagers can stage Zap segments for `pipagpu.sys` automatically.
+4. Copies the 8 `_DEP` dependency driver folders plus the `Graphics/QDCM` SoftwareComponent (`SWC\VEN_QCOM&DEV_253A&SWC_QDCM8250`, referenced by `qcdx8250.inf`) from `kona_bsp/Drivers/` into `staged_drivers/gpu_deps_pipa/`:
+   - `SOC/TrEE`, `SOC/System/CacheController`, `SOC/HexagonLoader`, `SOC/SMMU`, `SOC/IOMMU`, `SOC/ResetPower/ResetProtectionEnabler`, `SOC/System/SCM`, `Subsystems/CombinedSubsystem`, `Graphics/QDCM`.
+5. Verifies core D3D11/D3D12/Vulkan/OpenCL UMDs (`qcdx11arm64xum8250.dll`, `qcdx12arm64xum8250.dll`, `qcvk_icd_arm64x.json`, `qcvkarm64xum.dll`, `OpenCL_adreno.dll`) and Venus hardware video encode MFTs (`qcvidencarm64xmfth2648250.dll`, `qcvidencarm64xmfthevc8250.dll`, `qcvidencarm64xum8250.dll`) alongside `qcvss8250.mbn` ELF/SHA-256 integrity.
+6. Copies `pipa_firmware/gpu/a650_zap.{mdt,b00,b01,b02}` into `staged_drivers/gpu_zap_fw/` so both Windows (`phase11_gpu_stack.ps1`) and Linux (`stage_drivers_offline.py`) stagers can stage Zap segments for `pipagpu.sys` automatically.
 
 Transfer or share `staged_drivers/qcdx8250_pipa/`, `staged_drivers/gpu_deps_pipa/`, and `staged_drivers/gpu_zap_fw/` to the Windows host used for tablet deployment.
 
@@ -228,8 +229,8 @@ After Stage 3 passes and KDNET is connected (keep KDNET active for first GPU boo
 
 | Phase / Source | `Services\pipagpu\Status` Keys (`REG_DWORD`) | Meaning |
 |---|---|---|
-| **`DriverEntry`** (boot hardware init) | `CxGdscrBefore`, `CxGdscrAfter`, `CxHwCtrl`, `GmuClkRcgCmd`, `GmuClkCxCbcr`, `SmmuScr0`, `SmmuIdr0`, `MdssHwVersion`, `MdpHwVersion`, `GxGdscr`, `ForceGxOn`, `FalIntf`, `FalNextIntf`, `GmuGeneral7` | Captures CX GDSC bring-up, 200 MHz GMU clock state, GPU SMMU `sCR0`/`IDR0`, MDSS/MDP hardware version registers (`0x0AE00000`/`0x0AE01000`), runtime `ForceGxOn` flag (`0x03D00000` probed only when `ForceGxOn != 0 && (GxGdscr & 0x80000000) != 0`), `FAL10` veto registers, and `GMU_GENERAL_7=1`. |
-| **`ZapProbeThread`** (async boot volume poll + SCM PIL) | `ScmPasSupported`, `ZapMdtStatus`, `ZapMdtSize`, `ZapInitStatus`, `ZapMemSetupStatus`, `ZapSegmentsLoaded` | Confirms `pas_is_supported(13)`, `a650_zap.mdt` read status and byte size (`ZapMdtSize`), `PAS_INIT_IMAGE(13)`, `PAS_MEM_SETUP(13)`, and loaded segment count (`0xFFFFFFFF` = `PIPAGPU_STATUS_NOT_RUN` while pending). |
+| **`DriverEntry`** (boot hardware init) | `CxGdscrBefore`, `CxGdscrAfter`, `CxHwCtrl`, `GmuClkRcgCmd`, `GmuClkCxCbcr`, `SmmuScr0`, `SmmuIdr0`, `MdssHwVersion`, `MdpHwVersion`, `DispGdscr`, `DispMdpCbcr`, `GxGdscr`, `ForceGxOn`, `FalIntf`, `FalNextIntf`, `GmuGeneral7` | Captures CX GDSC bring-up, 200 MHz GMU clock state, GPU SMMU `sCR0`/`IDR0`, MDSS/MDP hardware version registers (`0x0AE00000`/`0x0AE01000`), read-only DISPCC snapshot (`DispGdscr` `0x0AF03000`, `DispMdpCbcr` `0x0AF0200C`), runtime `ForceGxOn` flag (`0x03D00000` probed only when `ForceGxOn != 0 && (GxGdscr & 0x80000000) != 0`), `FAL10` veto registers, and `GMU_GENERAL_7=1`. |
+| **`ZapProbeThread`** (async boot volume poll + SCM PIL) | `ScmPasSupported`, `VenusPasSupported`, `ZapMdtStatus`, `ZapMdtSize`, `ZapInitStatus`, `ZapMemSetupStatus`, `ZapSegmentsLoaded` | Confirms `pas_is_supported(13)` (Adreno GPU Zap) and `pas_is_supported(9)` (Venus video decode/encode), `a650_zap.mdt` read status and byte size (`ZapMdtSize`), `PAS_INIT_IMAGE(13)`, `PAS_MEM_SETUP(13)`, and loaded segment count (`0xFFFFFFFF` = `PIPAGPU_STATUS_NOT_RUN` while pending). |
 | **`IOCTL_PIPAGPU_AUTH_ZAP`** (on-demand auth probe) | `ZapAuthStatus`, `ZapAuthRes`, `ZapRemoteStateStatus`, `ZapRemoteStateRes` | Records SCM `x0`/`x1` from `PAS_AUTH_AND_RESET(13)` (`SCM_SVC_PIL` `0x02`, cmd `0x05`) and `SET_REMOTE_STATE(0, 13)` (`SCM_SVC_BOOT` `0x01`, cmd `0x0A`). |
 
 `pipagpu.sys` also exposes a failure-tolerant WDM device interface `\Device\PipaGpu` (`\DosDevices\PipaGpu` -> `\\.\PipaGpu`; if device creation fails, `DriverEntry` still returns `STATUS_SUCCESS`):
@@ -256,8 +257,15 @@ Once Stage 5a display output is stable:
      * `ktz8866.sys` handles both `GUID_CONSOLE_DISPLAY_STATE` (`0` = `PowerMonitorOff`, `1` = `PowerMonitorOn`, `2` = `PowerMonitorDim`) and `KtzD0Exit` (zeroing `0x04`/`0x05` and clearing `BL_EN` bit 6 in `0x08` without touching `KTZ_BIAS_CFG1` `0x09`), using a `500 ms` SPB I2C timeout (`KTZ_SPB_TIMEOUT_MS`), perceptual quadratic gamma mapping (`GammaCurve=1` default in device HW key; `0` = linear), and smooth ramp (`RampStepMs=512` ms default in `KTZ_BL_CFG2` `0x03`; telemetry `KtzBlCfg2`, `KtzGammaCurve`).
      * `nt36532spi.sys` handles `GUID_CONSOLE_DISPLAY_STATE` (emitting `tip=0` lift reports and pausing polling on `PowerMonitorOff`, scheduling `NtBringUpWorkItem` FW verification on `PowerMonitorOn`/`Dim`), computes real elapsed HID scan time via `KeQueryInterruptTime()`, and supports optional touch GPIO `WdfInterruptCreate` alongside timer polling.
      * `pipapwr.sys` runs `PwrD0Exit` (QCA IBS sleep byte `0xFE` when `KeepControllerAwake=0`) and `PwrD0Entry` BT resume recovery without duplicating child PDOs (honoring `BdAddrLo`/`BdAddrHi`; `pipabt` keeps `EnableLegacyBtProbe=0` by default).
-   - Brightness can also be exercised programmatically via `\\.\PipaBacklight` (or registry value `Brightness` `0..2047`) while checking that `NT36532` touch keeps stable panel bias (`LCM_POS`/`LCM_NEG`) across backlight-off transitions.
-4. **Once verification is complete**:
+   - Brightness can be controlled with zero dependencies via [`tools/pipa-brightness/`](../tools/pipa-brightness/) (`pipa-brightness.exe` native ARM64 tray/CLI app or `pipa-brightness.ps1` PowerShell fallback) over `\\.\PipaBacklight` (`IOCTL_KTZ8866_GET_BRIGHTNESS` `0x800`, `SET_BRIGHTNESS` `0x801`, `RELOAD_REGISTRY` `0x802`, `GET_CONFIG` `0x803`, `SET_CONFIG` `0x804`), with smooth 0–100% slider, `Win+Alt+Up/Down/0` hotkeys, live gamma/ramp tuning, and reboot persistence (`FLG_ADDREG_NOCLOBBER` in `ktz8866.inx` + `HKCU\Software\woa-pipa\PipaBrightness`). Check that `NT36532` touch keeps stable panel bias (`LCM_POS`/`LCM_NEG`) across backlight-off transitions.
+4. **Verify Hardware Video Decode/Encode (Venus `qcvss8250.mbn` + `qcvidenc*` MFTs)**:
+   - Confirm `Services\pipagpu\Status\VenusPasSupported=1` (TrustZone accepts PAS ID `9` for Venus).
+   - `qcdx8250.inf` registers the ARM64X Media Foundation hardware video encoders:
+     * `{7790EE16-08E3-426d-AADA-F96774308EA1}` — `QCOM Hardware Encoder - H264` (`qcvidencarm64xmfth2648250.dll`)
+     * `{5AAFFE75-4EA4-424C-89E3-4A1E3F9A570D}` — `QCOM Hardware Encoder - HEVC` (`qcvidencarm64xmfthevc8250.dll`)
+   - Hardware video decode (DXVA2 / D3D11 / D3D12 Video) runs via `qcdx11arm64xum8250.dll` / `qcdx12arm64xum8250.dll` + `qcvss8250.mbn` (ensure `Services\QCDX\Parameters\DisableVideo=0`).
+   - When testing USB-C DisplayPort Alt-Mode external displays (see [`TYPEC_BATTERY_GUIDE.md`](TYPEC_BATTERY_GUIDE.md)), set `Services\QCDX\Parameters\DisableExternal=0`.
+5. **Once verification is complete**:
    - Disable KDNET via `scripts\windows\RUN_PHASE9_KD_OFF.bat` for faster daily boot times.
 
 ---

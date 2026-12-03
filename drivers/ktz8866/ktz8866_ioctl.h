@@ -44,16 +44,50 @@ DEFINE_GUID(GUID_DEVINTERFACE_PIPA_BACKLIGHT,
 /*
  * IOCTL_KTZ8866_RELOAD_REGISTRY
  *   Input/Output: none. Re-reads the device key DWORD "Brightness" (1..2047,
- *                 default 1009) and applies it immediately.
+ *                 default 1009) plus "GammaCurve" and "RampStepMs", and applies immediately.
  */
 #define IOCTL_KTZ8866_RELOAD_REGISTRY \
     CTL_CODE(FILE_DEVICE_UNKNOWN, 0x802, METHOD_BUFFERED, FILE_WRITE_ACCESS)
 
+/*
+ * IOCTL_KTZ8866_GET_CONFIG
+ *   Output: KTZ8866_CONFIG (16 bytes) reporting gamma curve enablement, requested
+ *           ramp duration in ms, applied BL_CFG2 ramp code (0..15), and current DAC (0..2047).
+ */
+#define IOCTL_KTZ8866_GET_CONFIG \
+    CTL_CODE(FILE_DEVICE_UNKNOWN, 0x803, METHOD_BUFFERED, FILE_ANY_ACCESS)
+
+/*
+ * IOCTL_KTZ8866_SET_CONFIG
+ *   Input:  KTZ8866_SET_CONFIG_INPUT (12 bytes). Updates GammaCurve and/or RampStepMs
+ *           according to Flags, persists to the device registry key, and applies immediately.
+ *   Output: Optional KTZ8866_CONFIG (16 bytes) receiving the resulting configuration.
+ */
+#define IOCTL_KTZ8866_SET_CONFIG \
+    CTL_CODE(FILE_DEVICE_UNKNOWN, 0x804, METHOD_BUFFERED, FILE_WRITE_ACCESS)
+
+#define KTZ8866_CFG_FLAG_GAMMA      0x00000001u
+#define KTZ8866_CFG_FLAG_RAMP_MS    0x00000002u
+#define KTZ8866_MAX_RAMP_MS         32768u
+
 typedef struct _KTZ8866_BRIGHTNESS_INFO {
-    ULONG Brightness;        /* Current applied hardware brightness (0..2047) */
+    ULONG Brightness;        /* Current applied logical brightness (0..2047) */
     ULONG ActiveBrightness;  /* Saved active brightness for PowerMonitorOn (1..2047) */
     ULONG MaxBrightness;     /* Always KTZ8866_MAX_BRIGHTNESS (2047) */
     ULONG DisplayState;      /* MONITOR_DISPLAY_STATE: 0=Off, 1=On, 2=Dim */
 } KTZ8866_BRIGHTNESS_INFO, *PKTZ8866_BRIGHTNESS_INFO;
+
+typedef struct _KTZ8866_CONFIG {
+    ULONG GammaCurve;        /* 0 = linear, 1 = perceptual quadratic gamma curve */
+    ULONG RampStepMs;        /* Requested dimming ramp duration in ms (0..32768) */
+    ULONG RampCode;          /* Applied KTZ_BL_CFG2 ramp code (0..15) */
+    ULONG AppliedDac;        /* Current hardware 11-bit DAC value (0..2047) */
+} KTZ8866_CONFIG, *PKTZ8866_CONFIG;
+
+typedef struct _KTZ8866_SET_CONFIG_INPUT {
+    ULONG Flags;             /* Bitmask of KTZ8866_CFG_FLAG_* fields to update */
+    ULONG GammaCurve;        /* 0 = linear, nonzero = perceptual quadratic gamma */
+    ULONG RampStepMs;        /* Dimming ramp duration in ms (0 = instant, clamped to 32768) */
+} KTZ8866_SET_CONFIG_INPUT, *PKTZ8866_SET_CONFIG_INPUT;
 
 #endif /* KTZ8866_IOCTL_H */

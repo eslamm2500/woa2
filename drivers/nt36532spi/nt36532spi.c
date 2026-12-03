@@ -12,10 +12,11 @@
  * \SystemRoot\System32\drivers\nt36532_{csot,tianma}.bin (copied there by phase10, never shipped
  * in the repo), downloads it (port of pipa-mainline nt36xxx_fw_update.c, hw-CRC + cascade path),
  * waits for the FW reset state, reads FW info, then exposes a 10-contact parallel HID touchscreen
- * under mshidkmdf. Subscribes to GUID_CONSOLE_DISPLAY_STATE to pause polling & release down
+ * under mshidkmdf. Subscribes to GUID_CONSOLE_DISPLAY_STATE to pause touch & release down
  * contacts on PowerMonitorOff and verify/re-bring-up firmware via a workitem on PowerMonitorOn,
- * computes real HID scan time from KeQueryInterruptTime(), and optionally binds a GPIO touch IRQ
- * when present in _CRS while keeping timer polling active on the current DSDT.
+ * computes real HID scan time from KeQueryInterruptTime(), and runs interrupt-driven touch on
+ * GPIO 39 GpioInt when present in _CRS (with slow ESD/lift watchdog and automatic fallback to
+ * timer polling when GpioInt is absent or PollFallbackOnly=1).
  */
 #include <ntddk.h>
 #include <wdf.h>
@@ -85,6 +86,10 @@
 #define MAX_RD            128u
 #define QUP_SE4_GSIV      0x27Du         /* SPI4 controller GIC SPI in DSDT, not touch GPIO39 IRQ */
 
+#define NVT_HOST_CMD_DT2W    0x13u          /* Enter low-power wakeup gesture mode */
+#define NVT_GESTURE_DT2W_ID  0x0Cu          /* Double-tap wakeup gesture ID */
+#define DEFAULT_PALM_THRESH  80u            /* Default NT36532 d[p+5] palm area threshold (0 = off) */
+
 /* GUID_CONSOLE_DISPLAY_STATE {6fe69556-704a-47a0-8f24-c28d936fda47} */
 static const GUID NT_GUID_CONSOLE_DISPLAY_STATE = {
     0x6FE69556u, 0x704Au, 0x47A0u, { 0x8Fu, 0x24u, 0xC2u, 0x8Du, 0x93u, 0x6Fu, 0xDAu, 0x47u }
@@ -101,6 +106,15 @@ typedef struct _DEV_CTX {
     BOOLEAN fwOk;
     BOOLEAN started;
     BOOLEAN irqConnected;
+    BOOLEAN irqActiveSeen;
+    BOOLEAN forcePollOnly;
+    BOOLEAN enableDt2w;
+    BOOLEAN dt2wArmed;
+    BOOLEAN needBringUpAfterDt2w;
+    ULONG palmAreaThreshold;
+    LONG volatile irqEnabled;
+    ULONGLONG lastIrqTime;
+    LONGLONG lastDt2wWake;
     volatile BOOLEAN displayOff;
     volatile BOOLEAN polling;
     WDFTIMER poll;
@@ -114,7 +128,7 @@ typedef struct _DEV_CTX {
     UCHAR lastCid[10];
     UCHAR down[10]; USHORT lx[10], ly[10];   /* per-contact state: every contact that goes away gets a tip=0 report */
     ULONG hbLift;
-    ULONG hbPolls, hbReads, hbFail, hbReports, hbDropped, hbTouch;
+    ULONG hbPolls, hbReads, hbFail, hbReports, hbDropped, hbTouch, hbPalm, hbDt2w;
     LONG volatile hbIrq;
     ULONG rdFailLogCount;
     LARGE_INTEGER lastHbTime;
@@ -449,6 +463,7 @@ static NTSTATUS LoadFile(_In_ PCWSTR path, _Outptr_result_bytebuffer_(*len) UCHA
 #define MAX_CONTACTS 10
 #define RID_TOUCH    1
 #define RID_MAXCOUNT 2
+#define RID_SYSWAKE  3
 #define LX 17999
 #define LY 28799
 #define PX 1480     /* 0.01 cm */
@@ -456,6 +471,7 @@ static NTSTATUS LoadFile(_In_ PCWSTR path, _Outptr_result_bytebuffer_(*len) UCHA
 #pragma pack(push, 1)
 typedef struct { UCHAR tip; UCHAR cid; USHORT x; USHORT y; } CONTACT;
 typedef struct { UCHAR rid; CONTACT c[MAX_CONTACTS]; USHORT scan; UCHAR count; } TOUCH_REPORT;
+typedef struct { UCHAR rid; UCHAR wake; } SYSWAKE_REPORT;
 #pragma pack(pop)
 
 #define FINGER_COLL \
@@ -477,6 +493,13 @@ static const UCHAR g_ReportDesc[] = {
     0x55,0x00, 0x66,0x00,0x00, 0x45,0x00,
     0x09,0x54, 0x15,0x00, 0x25,0x7F, 0x75,0x08, 0x95,0x01, 0x81,0x02, /* contact count */
     0x85,RID_MAXCOUNT, 0x09,0x55, 0x25,MAX_CONTACTS, 0x75,0x08, 0x95,0x01, 0xB1,0x02, /* contact count max */
+    0xC0,
+    /* TLC 2: Generic Desktop -> System Control (System Wake Up for DT2W) */
+    0x05,0x01, 0x09,0x80, 0xA1,0x01,
+      0x85,RID_SYSWAKE,
+      0x15,0x00, 0x25,0x01, 0x75,0x01, 0x95,0x01,
+      0x09,0x83, 0x81,0x02,                                          /* System Wake Up */
+      0x75,0x07, 0x95,0x01, 0x81,0x03,                               /* padding */
     0xC0
 };
 static const HID_DESCRIPTOR g_HidDesc = {
@@ -538,7 +561,7 @@ VOID NtIoctl(WDFQUEUE q, WDFREQUEST r, size_t outLen, size_t inLen, ULONG code)
     WdfRequestComplete(r, st);
 }
 
-static VOID SendReport(_Inout_ PDEV_CTX c, _In_ const TOUCH_REPORT *rep)
+static VOID SendRawReport(_Inout_ PDEV_CTX c, _In_reads_bytes_(len) const VOID *buf, _In_ size_t len)
 {
     WDFREQUEST r;
     NTSTATUS st;
@@ -546,9 +569,25 @@ static VOID SendReport(_Inout_ PDEV_CTX c, _In_ const TOUCH_REPORT *rep)
     if (!c->readQ) return;
     if (!NT_SUCCESS(WdfIoQueueRetrieveNextRequest(c->readQ, &r))) { c->hbDropped++; return; }   /* nobody reading: drop */
     c->hbReports++;
-    st = CopyOut(r, rep, sizeof(*rep));
+    st = CopyOut(r, buf, len);
     if (!NT_SUCCESS(st)) LOG("report delivery failed %08X", st);
     WdfRequestComplete(r, st);
+}
+
+static VOID SendReport(_Inout_ PDEV_CTX c, _In_ const TOUCH_REPORT *rep)
+{
+    SendRawReport(c, rep, sizeof(*rep));
+}
+
+static VOID SendSysWakePulse(_Inout_ PDEV_CTX c)
+{
+    SYSWAKE_REPORT wr;
+
+    wr.rid = RID_SYSWAKE;
+    wr.wake = 1u;
+    SendRawReport(c, &wr, sizeof(wr));
+    wr.wake = 0u;
+    SendRawReport(c, &wr, sizeof(wr));
 }
 
 /* Caller holds c->ioLock at PASSIVE_LEVEL. */
@@ -647,7 +686,7 @@ static BOOLEAN NtCheckFwAliveLocked(_Inout_ PDEV_CTX c)
 }
 
 /* Caller holds c->ioLock at PASSIVE_LEVEL. */
-static VOID NtServiceTouchLocked(_Inout_ PDEV_CTX c, _Out_ ULONG *fingersOut)
+static VOID NtServiceTouchLocked(_Inout_ PDEV_CTX c, _Out_ ULONG *fingersOut, _In_ BOOLEAN fromIrq)
 {
     UCHAR d[POINT_DATA_LEN + PEN_DATA_LEN + 1] = { 0 };
     TOUCH_REPORT rep;
@@ -655,49 +694,60 @@ static VOID NtServiceTouchLocked(_Inout_ PDEV_CTX c, _Out_ ULONG *fingersOut)
     NTSTATUS rs;
 
     *fingersOut = 0;
-    c->hbPolls++;
+    if (!fromIrq) {
+        c->hbPolls++;
+    }
     rs = NvtRead(c, EVENT_BUF_ADDR, d, POINT_DATA_LEN + PEN_DATA_LEN);
     if (!NT_SUCCESS(rs)) {
         c->hbFail++;
         if (++c->rdFailLogCount <= 5u) {
-            LOG("poll: read failed %08X", rs);
+            LOG("%s: read failed %08X", fromIrq ? "irq" : "poll", rs);
         }
         return;
     }
     c->hbReads++;
 
     {   /* Drop-out recovery: the NT36532 is flash-less. If it resets (ESD, rail glitch) it loses its firmware and
-           the event buffer reads the 0x77 ESD/reset pattern. After ~1 s of that, re-download the
+           the event buffer reads the 0x77 ESD/reset pattern. After ~1-2 s of that, re-download the
            firmware (at most once every 10 s). */
         ULONG k, e77 = 1; LARGE_INTEGER now;   /* all-0xFF is NOT a failure: it is the normal idle
                                                   buffer once a finger has been seen (touches keep coming) */
+        ULONG deadThresh = (c->irqConnected && c->irqActiveSeen && !c->forcePollOnly) ? 2u : 50u;
         for (k = 0; k < 8; k++) { if (d[k] != 0x77) e77 = 0; }
         if (e77) c->deadPolls++; else c->deadPolls = 0;
         KeQuerySystemTimePrecise(&now);
-        if (c->deadPolls >= 50 && now.QuadPart - c->lastRecover > 100000000LL) {
+        if (c->deadPolls >= deadThresh && now.QuadPart - c->lastRecover > 100000000LL) {
             c->lastRecover = now.QuadPart; c->recoveries++;
-            LOG("recover #%lu: controller not answering (0x77 for %lu polls) - re-downloading firmware",
+            LOG("recover #%lu: controller not answering (0x77 for %lu checks) - re-downloading firmware",
                 c->recoveries, c->deadPolls);
+            (VOID)InterlockedExchange(&c->irqEnabled, 0);
             NtEmitLiftReportLocked(c);
             BringUp(c);
-            LOG("recover #%lu: %s", c->recoveries, c->fwOk ? "firmware reloaded, polling resumes" : "FAILED (will retry)");
-            if (!c->fwOk) { c->fwOk = TRUE; c->deadPolls = 0; }   /* keep polling so a later retry can happen */
+            c->irqActiveSeen = FALSE;
+            if (c->fwOk && !c->displayOff && c->started && c->irqConnected && !c->forcePollOnly) {
+                (VOID)InterlockedExchange(&c->irqEnabled, 1);
+            }
+            LOG("recover #%lu: %s", c->recoveries, c->fwOk ? "firmware reloaded, touch resumes" : "FAILED (will retry)");
+            c->deadPolls = 0;
             return;
         }
     }
 
-    {   /* heartbeat every ~10 s: shows whether polling, the SPI reads, the controller and the HID reader are alive */
+    {   /* heartbeat every ~10 s: shows whether polling/IRQ, the SPI reads, the controller and the HID reader are alive */
         LARGE_INTEGER now; KeQuerySystemTimePrecise(&now);
         if (now.QuadPart - c->lastHbTime.QuadPart > 100000000LL) {
             ULONG k, same77 = 1, sameFF = 1, zero = 1;
             ULONG irqCnt = (ULONG)InterlockedExchange(&c->hbIrq, 0);
+            const char *modeStr = (c->irqConnected && !c->forcePollOnly)
+                ? (c->irqActiveSeen ? "IRQ" : "IRQ-WAIT")
+                : "POLL";
             for (k = 1; k < 8; k++) { if (d[k] != 0x77) same77 = 0; if (d[k] != 0xFF) sameFF = 0; if (d[k]) zero = 0; }
-            LOG("hb: polls=%lu reads=%lu fail=%lu irqs=%lu touches=%lu reports=%lu lifts=%lu dropped(no HID read)=%lu raw=%02X %02X %02X %02X %02X %02X %02X %02X%s%s%s",
-                c->hbPolls, c->hbReads, c->hbFail, irqCnt, c->hbTouch, c->hbReports, c->hbLift, c->hbDropped,
+            LOG("hb[%s]: polls=%lu reads=%lu fail=%lu irqs=%lu touches=%lu reports=%lu lifts=%lu palms=%lu dt2w=%lu dropped(no HID read)=%lu raw=%02X %02X %02X %02X %02X %02X %02X %02X%s%s%s",
+                modeStr, c->hbPolls, c->hbReads, c->hbFail, irqCnt, c->hbTouch, c->hbReports, c->hbLift, c->hbPalm, c->hbDt2w, c->hbDropped,
                 d[0], d[1], d[2], d[3], d[4], d[5], d[6], d[7],
                 same77 ? " [ESD/reset pattern 0x77]" : "", sameFF ? " [all FF: idle]" : "", zero ? " [zeros]" : "");
             c->lastHbTime = now;
-            c->hbPolls = c->hbReads = c->hbFail = c->hbTouch = c->hbReports = c->hbDropped = c->hbLift = 0;
+            c->hbPolls = c->hbReads = c->hbFail = c->hbTouch = c->hbReports = c->hbDropped = c->hbLift = c->hbPalm = c->hbDt2w = 0;
         }
     }
 
@@ -705,8 +755,9 @@ static VOID NtServiceTouchLocked(_Inout_ PDEV_CTX c, _Out_ ULONG *fingersOut)
     rep.rid = RID_TOUCH;
     {   /* 2026-11-28 touch drop-out fix: previously a contact that disappeared while another finger stayed down
            (or was dropped as junk) never got a tip=0 report, so Windows kept it "down" forever. Once enough
-           ghost contacts piled up, Windows stopped taking touch input until reboot. Now: dedupe IDs, and every
-           contact that was down last time and is gone now is reported once with tip=0 at its last position. */
+           ghost contacts piled up, Windows stopped taking touch input until reboot. Now: dedupe IDs, reject
+           oversized palm contacts (d[p+5] >= palmAreaThreshold), and every contact that was down last time
+           and is gone/rejected now is reported once with tip=0 at its last position. */
         UCHAR cur[10] = { 0 }; ULONG k;
         for (i = 0; i < 10; i++) {
             ULONG p = 6 * i, id = d[p] >> 3, stt = d[p] & 7, cid;
@@ -714,7 +765,12 @@ static VOID NtServiceTouchLocked(_Inout_ PDEV_CTX c, _Out_ ULONG *fingersOut)
             cid = id - 1;
             if ((stt == 1 || stt == 2) && !cur[cid] && n < MAX_CONTACTS) {
                 ULONG x = (d[p + 1] << 8) | d[p + 2], y = (d[p + 3] << 8) | d[p + 4];
+                ULONG area = d[p + 5];
                 if (x > LX + 200 || y > LY + 200) continue;   /* junk (a down contact then gets lifted below) */
+                if (c->palmAreaThreshold != 0u && area >= c->palmAreaThreshold) {
+                    c->hbPalm++;
+                    continue;   /* palm rejected; any previously down cid gets lifted below */
+                }
                 if (x > LX) x = LX;                            /* edge contacts can read 18000/28800: clamp */
                 if (y > LY) y = LY;
                 rep.c[n].tip = 1; rep.c[n].cid = (UCHAR)cid; rep.c[n].x = (USHORT)x; rep.c[n].y = (USHORT)y;
@@ -742,6 +798,97 @@ static VOID NtServiceTouchLocked(_Inout_ PDEV_CTX c, _Out_ ULONG *fingersOut)
     *fingersOut = n;
 }
 
+/* Caller holds c->ioLock at PASSIVE_LEVEL. Sends NT36532 wakeup gesture command 0x13. */
+static BOOLEAN NtEnterDt2wLocked(_Inout_ PDEV_CTX c)
+{
+    UCHAR scratch[4];
+    UCHAR cmd = NVT_HOST_CMD_DT2W;
+    NTSTATUS st;
+
+    if (!c->enableDt2w || !c->started || !c->fwOk || c->se == NULL) {
+        return FALSE;
+    }
+    if (((rd(c, GENI_FW_REVISION_RO) >> 8) & 0xFFu) != 1u ||
+        (rd(c, GENI_SER_M_CLK_CFG) & 1u) == 0u) {
+        return FALSE;
+    }
+
+    st = NvtSetPage(c, EVENT_BUF_ADDR);
+    if (NT_SUCCESS(st)) {
+        st = NvtWriteRaw(c, EV_HOST_CMD, &cmd, 1u, scratch);
+    }
+    if (!NT_SUCCESS(st)) {
+        LOG("dt2w: enter gesture mode (0x13) failed st=0x%08X; falling back to normal suspend", st);
+        return FALSE;
+    }
+
+    c->dt2wArmed = TRUE;
+    c->needBringUpAfterDt2w = TRUE;
+    LOG("dt2w: armed low-power wakeup gesture mode (irq=%lu)",
+        (ULONG)(c->irqConnected && !c->forcePollOnly));
+    return TRUE;
+}
+
+/* Caller holds c->ioLock at PASSIVE_LEVEL while c->displayOff && c->dt2wArmed. */
+static VOID NtServiceDt2wLocked(_Inout_ PDEV_CTX c)
+{
+    UCHAR d[8] = { 0 };
+    ULONG k;
+    ULONG e77 = 1u;
+    UCHAR gestId;
+    NTSTATUS rs;
+
+    if (!c->started || !c->displayOff || !c->dt2wArmed || !c->fwOk || c->se == NULL) {
+        return;
+    }
+    if (((rd(c, GENI_FW_REVISION_RO) >> 8) & 0xFFu) != 1u ||
+        (rd(c, GENI_SER_M_CLK_CFG) & 1u) == 0u) {
+        LOG("dt2w: SE4 clock/power lost during display off - disarming DT2W");
+        c->dt2wArmed = FALSE;
+        (VOID)InterlockedExchange(&c->irqEnabled, 0);
+        return;
+    }
+
+    rs = NvtRead(c, EVENT_BUF_ADDR, d, sizeof(d));
+    if (!NT_SUCCESS(rs)) {
+        LOG("dt2w: read failed st=0x%08X - disarming DT2W", rs);
+        c->dt2wArmed = FALSE;
+        (VOID)InterlockedExchange(&c->irqEnabled, 0);
+        return;
+    }
+
+    for (k = 0u; k < sizeof(d); k++) {
+        if (d[k] != 0x77u) {
+            e77 = 0u;
+            break;
+        }
+    }
+    if (e77 != 0u) {
+        /* Panel rail was cut and flash-less NT36532 reset; fall back cleanly to normal suspend. */
+        LOG("dt2w: controller reset (0x77) during display off - disarming DT2W");
+        c->dt2wArmed = FALSE;
+        (VOID)InterlockedExchange(&c->irqEnabled, 0);
+        return;
+    }
+
+    if (d[0] == 0x00u || d[0] == 0xFFu) {
+        return;
+    }
+
+    gestId = (UCHAR)(d[0] >> 3);
+    if (gestId == NVT_GESTURE_DT2W_ID || d[0] == NVT_GESTURE_DT2W_ID) {
+        LARGE_INTEGER now;
+        KeQuerySystemTimePrecise(&now);
+        if (now.QuadPart - c->lastDt2wWake > 10000000LL) {
+            c->lastDt2wWake = now.QuadPart;
+            c->hbDt2w++;
+            LOG("dt2w: double-tap detected (raw=%02X %02X, gestId=0x%02X) - sending HID System Wake",
+                d[0], d[1], gestId);
+            SendSysWakePulse(c);
+        }
+    }
+}
+
 _Use_decl_annotations_
 VOID NtPoll(WDFTIMER t)
 {
@@ -749,23 +896,76 @@ VOID NtPoll(WDFTIMER t)
     ULONG n = 0;
     BOOLEAN rearm = FALSE;
     BOOLEAN irqMode = FALSE;
+    BOOLEAN irqConfirmed = FALSE;
+    BOOLEAN fwReady = FALSE;
+    BOOLEAN dt2wPoll = FALSE;
+    ULONGLONG nowInt;
 
     WdfWaitLockAcquire(c->ioLock, NULL);
-    if (!c->displayOff && c->polling && c->fwOk && c->se != NULL) {
-        NtServiceTouchLocked(c, &n);
-    }
-    if (c->polling && !c->displayOff && c->fwOk && c->se != NULL) {
-        rearm = TRUE;
-        irqMode = c->irqConnected;
+    if (c->started && c->displayOff && c->dt2wArmed && c->se != NULL) {
+        NtServiceDt2wLocked(c);
+        if (c->started && c->displayOff && c->dt2wArmed && c->se != NULL &&
+            (!c->irqConnected || c->forcePollOnly)) {
+            rearm = TRUE;
+            dt2wPoll = TRUE;
+        }
+    } else if (c->started && !c->displayOff && c->polling && c->se != NULL) {
+        irqMode = (c->irqConnected && !c->forcePollOnly) ? TRUE : FALSE;
+        irqConfirmed = (irqMode && c->irqActiveSeen) ? TRUE : FALSE;
+
+        if (!c->fwOk) {
+            LARGE_INTEGER nowSys;
+            KeQuerySystemTimePrecise(&nowSys);
+            if (nowSys.QuadPart - c->lastRecover > 100000000LL) {
+                c->lastRecover = nowSys.QuadPart;
+                c->recoveries++;
+                LOG("recover retry #%lu: re-downloading firmware", c->recoveries);
+                BringUp(c);
+                c->irqActiveSeen = FALSE;
+                if (c->fwOk && irqMode) {
+                    (VOID)InterlockedExchange(&c->irqEnabled, 1);
+                }
+            }
+        } else if (irqConfirmed) {
+            /* True IRQ-driven mode: only poll SPI as a 1 Hz idle ESD/heartbeat watchdog, or
+             * as a 50 ms lift safety net when contacts are down and no IRQ arrived for >40 ms. */
+            nowInt = KeQueryInterruptTime();
+            if (c->lastFingers == 0u || nowInt <= c->lastIrqTime || (nowInt - c->lastIrqTime) > 400000ULL) {
+                NtServiceTouchLocked(c, &n, FALSE);
+            } else {
+                n = c->lastFingers;
+            }
+        } else {
+            NtServiceTouchLocked(c, &n, FALSE);
+        }
+
+        if (c->started && c->polling && !c->displayOff && c->se != NULL) {
+            rearm = TRUE;
+            fwReady = c->fwOk;
+            irqMode = (c->irqConnected && !c->forcePollOnly) ? TRUE : FALSE;
+            irqConfirmed = (irqMode && c->irqActiveSeen) ? TRUE : FALSE;
+        }
     }
     WdfWaitLockRelease(c->ioLock);
 
     if (rearm) {
-        ULONG delayMs = (n != 0u) ? 10u : (irqMode ? 50u : 20u);
+        ULONG delayMs;
+        if (dt2wPoll) {
+            delayMs = 100u;
+        } else if (!fwReady) {
+            delayMs = 1000u;
+        } else if (irqConfirmed) {
+            delayMs = (n != 0u) ? 50u : 1000u;
+        } else if (irqMode) {
+            /* GpioInt connected, awaiting first hardware IRQ: gentle fallback until IRQ fires. */
+            delayMs = (n != 0u) ? 15u : 100u;
+        } else {
+            delayMs = (n != 0u) ? 10u : 20u;
+        }
         WdfTimerStart(t, WDF_REL_TIMEOUT_IN_MS(delayMs));
     } else {
-        LOG("poll: stopped (polling=%lu displayOff=%lu fwOk=%lu se=%p)",
-            (ULONG)c->polling, (ULONG)c->displayOff, (ULONG)c->fwOk, c->se);
+        LOG("poll: stopped (started=%lu polling=%lu displayOff=%lu dt2w=%lu fwOk=%lu se=%p)",
+            (ULONG)c->started, (ULONG)c->polling, (ULONG)c->displayOff, (ULONG)c->dt2wArmed, (ULONG)c->fwOk, c->se);
     }
 }
 
@@ -777,18 +977,30 @@ VOID NtBringUpWorkItem(WDFWORKITEM workItem)
 
     WdfWaitLockAcquire(c->ioLock, NULL);
     if (!c->displayOff && c->started && c->se != NULL) {
-        if (!NtCheckFwAliveLocked(c)) {
-            LOG("display wake: FW check failed or 0x77 reset detected - running BringUp");
+        BOOLEAN forceBringUp = c->needBringUpAfterDt2w;
+        c->dt2wArmed = FALSE;
+        c->needBringUpAfterDt2w = FALSE;
+        if (forceBringUp || !NtCheckFwAliveLocked(c)) {
+            LOG("display wake: %s - running BringUp",
+                forceBringUp ? "exiting DT2W gesture mode" : "FW check failed or 0x77 reset detected");
+            (VOID)InterlockedExchange(&c->irqEnabled, 0);
             NtEmitLiftReportLocked(c);
             BringUp(c);
+            c->irqActiveSeen = FALSE;
         }
-        if (!c->displayOff && c->fwOk && c->se != NULL && !c->polling) {
-            c->polling = TRUE;
-            c->lastScanTime = KeQueryInterruptTime();
-            if (c->poll != NULL) {
-                WdfTimerStart(c->poll, WDF_REL_TIMEOUT_IN_MS(20));
+        if (!c->displayOff && c->started && c->fwOk && c->se != NULL) {
+            if (c->irqConnected && !c->forcePollOnly) {
+                (VOID)InterlockedExchange(&c->irqEnabled, 1);
             }
-            LOG("display wake: polling restarted");
+            if (!c->polling) {
+                c->polling = TRUE;
+                c->lastScanTime = KeQueryInterruptTime();
+                if (c->poll != NULL) {
+                    WdfTimerStart(c->poll, WDF_REL_TIMEOUT_IN_MS(20));
+                }
+                LOG("display wake: touch resumed (irq=%lu)",
+                    (ULONG)(c->irqConnected && !c->forcePollOnly));
+            }
         }
     }
     WdfWaitLockRelease(c->ioLock);
@@ -801,6 +1013,10 @@ BOOLEAN NtIrqIsr(WDFINTERRUPT Interrupt, ULONG MessageID)
     PDEV_CTX c = GetCtx(WdfInterruptGetDevice(Interrupt));
 
     UNREFERENCED_PARAMETER(MessageID);
+
+    if (InterlockedCompareExchange(&c->irqEnabled, 0, 0) == 0) {
+        return TRUE;
+    }
 
     (VOID)InterlockedIncrement(&c->hbIrq);
     (VOID)WdfInterruptQueueWorkItemForIsr(Interrupt);
@@ -816,8 +1032,20 @@ VOID NtIrqWorkItem(WDFINTERRUPT Interrupt, WDFOBJECT AssociatedObject)
     UNREFERENCED_PARAMETER(AssociatedObject);
 
     WdfWaitLockAcquire(c->ioLock, NULL);
-    if (!c->displayOff && c->fwOk && c->se != NULL) {
-        NtServiceTouchLocked(c, &n);
+    if (c->started && c->fwOk && c->se != NULL &&
+        InterlockedCompareExchange(&c->irqEnabled, 0, 0) != 0) {
+        if (c->displayOff) {
+            if (c->dt2wArmed) {
+                NtServiceDt2wLocked(c);
+            }
+        } else {
+            c->lastIrqTime = KeQueryInterruptTime();
+            if (!c->irqActiveSeen) {
+                c->irqActiveSeen = TRUE;
+                LOG("touch GPIO IRQ active - switching to interrupt-driven mode (1 Hz watchdog)");
+            }
+            NtServiceTouchLocked(c, &n, TRUE);
+        }
     }
     WdfWaitLockRelease(c->ioLock);
 }
@@ -850,22 +1078,46 @@ NTSTATUS NtPowerSettingCallback(
     newState = *(const ULONG *)Value;
 
     if (newState == (ULONG)PowerMonitorOff) {
+        BOOLEAN armedDt2w = FALSE;
+        BOOLEAN dt2wNeedsPoll = FALSE;
+
+        (VOID)InterlockedExchange(&c->irqEnabled, 0);
+
         WdfWaitLockAcquire(c->ioLock, NULL);
         c->displayOff = TRUE;
         c->polling = FALSE;
         NtEmitLiftReportLocked(c);
+        armedDt2w = NtEnterDt2wLocked(c);
+        if (armedDt2w) {
+            if (c->irqConnected && !c->forcePollOnly) {
+                (VOID)InterlockedExchange(&c->irqEnabled, 1);
+            } else {
+                dt2wNeedsPoll = TRUE;
+            }
+        }
         WdfWaitLockRelease(c->ioLock);
 
-        /* Stop timer outside ioLock so an in-flight NtPoll never deadlocks. */
+        /* Stop active poll timer & flush wake workitem outside ioLock so neither deadlocks. */
         if (c->poll != NULL) {
             WdfTimerStop(c->poll, TRUE);
         }
-        LOG("display off: polling stopped");
+        if (c->bringUpWork != NULL) {
+            WdfWorkItemFlush(c->bringUpWork);
+        }
+        if (dt2wNeedsPoll && c->poll != NULL) {
+            WdfWaitLockAcquire(c->ioLock, NULL);
+            if (c->started && c->displayOff && c->dt2wArmed) {
+                WdfTimerStart(c->poll, WDF_REL_TIMEOUT_IN_MS(100));
+            }
+            WdfWaitLockRelease(c->ioLock);
+        }
+        LOG("display off: %s", armedDt2w ? "DT2W armed" : "touch quiesced");
     } else if (newState == (ULONG)PowerMonitorOn || newState == (ULONG)PowerMonitorDim) {
         BOOLEAN needWork = FALSE;
 
         WdfWaitLockAcquire(c->ioLock, NULL);
         c->displayOff = FALSE;
+        c->dt2wArmed = FALSE;
         if (c->started && c->se != NULL && !c->polling) {
             needWork = TRUE;
         }
@@ -996,7 +1248,45 @@ NTSTATUS NtPrepare(WDFDEVICE dev, WDFCMRESLIST raw, WDFCMRESLIST xl)
         return STATUS_SUCCESS;
     }
 
-    if (irqXl != NULL && irqRaw != NULL) {
+    /* Optional registry overrides under Services\nt36532spi\Parameters:
+     *   PollFallbackOnly  (DWORD, default 0): 1 forces timer polling even if GPIO39 GpioInt is present
+     *   EnableDt2w        (DWORD, default 0): 1 arms NT36532 wakeup gesture (0x13) on PowerMonitorOff
+     *   PalmAreaThreshold (DWORD, default 80): reject contacts with d[p+5] >= threshold (0 = disabled) */
+    c->forcePollOnly = FALSE;
+    c->enableDt2w = FALSE;
+    c->palmAreaThreshold = DEFAULT_PALM_THRESH;
+    {
+        WDFKEY paramsKey = NULL;
+        NTSTATUS regSt = WdfDriverOpenParametersRegistryKey(
+            WdfDeviceGetDriver(dev), KEY_READ, WDF_NO_OBJECT_ATTRIBUTES, &paramsKey);
+        if (NT_SUCCESS(regSt)) {
+            ULONG val = 0;
+            {
+                DECLARE_CONST_UNICODE_STRING(valName, L"PollFallbackOnly");
+                if (NT_SUCCESS(WdfRegistryQueryULong(paramsKey, &valName, &val)) && val != 0u) {
+                    c->forcePollOnly = TRUE;
+                    LOG("PollFallbackOnly=1 in registry; forcing timer polling mode");
+                }
+            }
+            {
+                DECLARE_CONST_UNICODE_STRING(valName, L"EnableDt2w");
+                if (NT_SUCCESS(WdfRegistryQueryULong(paramsKey, &valName, &val))) {
+                    c->enableDt2w = (val != 0u) ? TRUE : FALSE;
+                }
+            }
+            {
+                DECLARE_CONST_UNICODE_STRING(valName, L"PalmAreaThreshold");
+                if (NT_SUCCESS(WdfRegistryQueryULong(paramsKey, &valName, &val))) {
+                    c->palmAreaThreshold = (val > 255u) ? 255u : val;
+                }
+            }
+            WdfRegistryClose(paramsKey);
+        }
+        LOG("config: pollOnly=%lu enableDt2w=%lu palmAreaThreshold=%lu",
+            (ULONG)c->forcePollOnly, (ULONG)c->enableDt2w, c->palmAreaThreshold);
+    }
+
+    if (irqXl != NULL && irqRaw != NULL && !c->forcePollOnly) {
         if (c->irq == NULL) {
             WDF_INTERRUPT_CONFIG ic;
             WDF_INTERRUPT_CONFIG_INIT(&ic, NtIrqIsr, NULL);
@@ -1012,13 +1302,16 @@ NTSTATUS NtPrepare(WDFDEVICE dev, WDFCMRESLIST raw, WDFCMRESLIST xl)
             }
             if (NT_SUCCESS(st)) {
                 c->irqConnected = TRUE;
-                LOG("connected touch IRQ vec=0x%lX passive=%lu", irqXl->u.Interrupt.Vector, (ULONG)ic.PassiveHandling);
+                LOG("connected touch IRQ vec=0x%lX flags=0x%X passive=%lu",
+                    irqXl->u.Interrupt.Vector, (ULONG)irqXl->Flags, (ULONG)ic.PassiveHandling);
             } else {
                 LOG("WdfInterruptCreate failed st=0x%08X; using timer polling", st);
             }
         } else {
             c->irqConnected = TRUE;
         }
+    } else if (irqXl == NULL) {
+        LOG("no GPIO39 GpioInt in _CRS; using timer polling fallback");
     }
 
     if (c->powerCbHandle == NULL) {
@@ -1055,6 +1348,7 @@ NTSTATUS NtRelease(WDFDEVICE dev, WDFCMRESLIST xl)
         PoUnregisterPowerSettingCallback(cbHandle);
     }
 
+    (VOID)InterlockedExchange(&c->irqEnabled, 0);
     c->polling = FALSE;
     if (c->poll != NULL) {
         WdfTimerStop(c->poll, TRUE);
@@ -1067,6 +1361,9 @@ NTSTATUS NtRelease(WDFDEVICE dev, WDFCMRESLIST xl)
     c->started = FALSE;
     c->fwOk = FALSE;
     c->irqConnected = FALSE;
+    c->irqActiveSeen = FALSE;
+    c->dt2wArmed = FALSE;
+    c->needBringUpAfterDt2w = FALSE;
     se = c->se;
     c->se = NULL;
     WdfWaitLockRelease(c->ioLock);
@@ -1082,15 +1379,24 @@ NTSTATUS NtD0Exit(WDFDEVICE dev, WDF_POWER_DEVICE_STATE target)
 {
     PDEV_CTX c = GetCtx(dev);
 
-    LOG("D0 exit -> D%d (polling stops)", (int)target - 1);
+    LOG("D0 exit -> D%d (quiescing IRQ & timer)", (int)target - 1);
+
+    (VOID)InterlockedExchange(&c->irqEnabled, 0);
 
     WdfWaitLockAcquire(c->ioLock, NULL);
+    c->started = FALSE;
     c->polling = FALSE;
+    c->irqActiveSeen = FALSE;
+    c->dt2wArmed = FALSE;
+    c->needBringUpAfterDt2w = FALSE;
     NtEmitLiftReportLocked(c);
     WdfWaitLockRelease(c->ioLock);
 
     if (c->poll != NULL) {
         WdfTimerStop(c->poll, TRUE);
+    }
+    if (c->bringUpWork != NULL) {
+        WdfWorkItemFlush(c->bringUpWork);
     }
     return STATUS_SUCCESS;
 }
@@ -1136,24 +1442,32 @@ _Use_decl_annotations_
 NTSTATUS NtD0Entry(WDFDEVICE dev, WDF_POWER_DEVICE_STATE prev)
 {
     PDEV_CTX c = GetCtx(dev);
-    BOOLEAN startedPolling = FALSE;
+    BOOLEAN startedTouch = FALSE;
+    BOOLEAN useIrq = FALSE;
 
     LOG("D0 entry (from D%d)", (int)prev - 1);
     if (!c->se) return STATUS_SUCCESS;
 
     WdfWaitLockAcquire(c->ioLock, NULL);
     c->started = TRUE;
+    c->irqActiveSeen = FALSE;
+    (VOID)InterlockedExchange(&c->irqEnabled, 0);
     BringUp(c);                        /* never fail start during bring-up */
     if (c->fwOk && !c->displayOff) {
+        useIrq = (c->irqConnected && !c->forcePollOnly) ? TRUE : FALSE;
+        if (useIrq) {
+            (VOID)InterlockedExchange(&c->irqEnabled, 1);
+        }
         c->polling = TRUE;
         c->lastScanTime = KeQueryInterruptTime();
         if (c->poll) WdfTimerStart(c->poll, WDF_REL_TIMEOUT_IN_MS(200));
-        startedPolling = TRUE;
+        startedTouch = TRUE;
     }
     WdfWaitLockRelease(c->ioLock);
 
-    if (startedPolling) {
-        LOG("polling started - touch the screen (hb build)");
+    if (startedTouch) {
+        LOG("touch started (%s mode) - touch the screen",
+            useIrq ? "GPIO39 IRQ + watchdog" : "timer polling");
     }
     return STATUS_SUCCESS;
 }

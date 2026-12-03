@@ -66,7 +66,8 @@ typedef struct gcc_domain {
 #define CLOCK_CTL_DISPCC 2u
 #define CLOCK_CTL_TCSR 3u
 #define CLOCK_CTL_VIDEOCC 4u
-#define CLOCK_CTL_COUNT 5u
+#define CLOCK_CTL_CAMCC 5u
+#define CLOCK_CTL_COUNT 6u
 
 typedef struct gcc_clock {
     const char* name;

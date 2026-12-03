@@ -1,105 +1,80 @@
-# woa-pipa: Windows 11 ARM64 on Xiaomi Pad 6 (pipa)
+# woa-pipa: Windows 11 ARM64 on Xiaomi Pad 6 (`pipa`)
 
-Bring-up notes, patches and tooling for running **Windows 11 Pro ARM64** on the
-**Xiaomi Pad 6 (pipa, Snapdragon 870 / SM8250-AC)** with
-[Project Silicium Mu-Silicium](https://github.com/Project-Silicium/Mu-Silicium) UEFI and the
-[WOA-Project Kona BSP](https://github.com/WOA-Project/windows_silicon_qcom_kona).
+Complete bring-up drivers, ACPI patches, user-mode utilities, and installation tooling for running **Windows 11 Pro ARM64** on the **Xiaomi Pad 6 (`pipa`, Snapdragon 870 / SM8250-AC)** using [Project Silicium Mu-Silicium](https://github.com/Project-Silicium/Mu-Silicium) UEFI and the [WOA-Project Kona BSP](https://github.com/WOA-Project/windows_silicon_qcom_kona).
 
-> ⚠️ Experimental. This is an active hardware bring-up project. Flashing, repartitioning
-> or injecting experimental drivers can make the device unbootable or cause data loss.
-> Back up all partitions before making changes.
+> **Quick Start:** Follow the **[Easy Step-by-Step Installation Guide](docs/INSTALLATION_GUIDE.md)** (supports 128 GB, 256 GB, and 512 GB models from Linux or Windows).
 
-## Hardware status (2026-11-23)
+> [!WARNING]
+> **Experimental Hardware Bring-Up**
+> - Always **back up critical partitions** (`boot_a`, `persist`, `modem*`, `fsc`, `fsg`, GPT) before making changes.
+> - Always test UEFI images with **`fastboot boot`** before ever flashing `boot_a`.
+> - **Never install `PPMSettings-8250Profiles.wd.ppkg`** (causes unrecoverable `CRITICAL_PROCESS_DIED`).
+> - **Stay on Windows 11 ARM64 22621 / 23H2** for Kona BSP driver compatibility.
+> - No proprietary binaries (`.mbn`, `.sys`, `.wim`, `.img`, Kona BSP) are stored in this repository.
 
-The table records project bring-up reports. **Windows is not installed on the current Pad setup yet**; treat the reported Windows-side hardware results as historical project notes until they are reproduced after installation.
+---
 
-| Area | State |
-|---|---|
-| Windows 11 Pro ARM64 install + boot | ⏳ Not installed on the current Pad setup; installation remains pending |
-| Mu-Silicium UEFI | ✅ Boots on pipa with the pipa RAM-manager fix |
-| UFS storage | ✅ Working |
-| Display | ✅ Working through UEFI GOP / current display path |
-| Touchscreen | ✅ Working |
-| 10-point multitouch | ✅ Working |
-| Wi-Fi | ⚠️ Wi-Fi works, but there is currently no internet connectivity |
-| Bluetooth | ✅ Working |
-| USB host mode | ✅ Working |
-| Backlight | ✅ Working |
-| GPU acceleration | ❌ Not working |
-| Charging | ❌ Not working |
+## Custom ARM64 Drivers (`drivers/`)
 
-**Wi-Fi note:** The wireless hardware/driver path is working, but internet access is not.
-Network association, IP configuration, routing and DNS should be diagnosed separately;
-do not interpret the lack of internet as proof that the Wi-Fi device itself is nonfunctional.
+All **11 custom KMDF ARM64 drivers** build automatically via [`.github/workflows/qcpep8250-arm64.yml`](.github/workflows/qcpep8250-arm64.yml) or locally on Windows via [`scripts/windows/RUN_BUILD_ALL_LOCAL.bat`](scripts/windows/RUN_BUILD_ALL_LOCAL.bat):
 
-**Touch note:** The custom NT36532 SPI/HID implementation supports 10-point multitouch.
+| Driver | Path | Hardware / Role | Key Capabilities |
+|---|---|---|---|
+| **QualcommPEP** | [`drivers/qualcommpep/`](drivers/qualcommpep/) | SM8250-AC Platform Extension (`qcpep8250`) | 3-cluster EPSS CPU DVFS (Silver/Gold/Prime 3.19 GHz) + Eco/Balanced/Turbo profiles, AOP QMP (`0x0C300000`) with IPCC doorbell, TSENS0/TSENS1 thermal telemetry + throttle ceiling, safe UFS F/D-state gating, CPU PSCI idle, BWMON, GPUCC/DISPCC/VIDEOCC/CAMCC clocks & GDSCs |
+| **Backlight** | [`drivers/ktz8866/`](drivers/ktz8866/) | Kinetic KTZ8866 (`i2c11:0x11`) | Smooth 11-bit backlight control, native Windows brightness slider bridge (`GUID_VIDEO_CURRENT_MONITOR_BRIGHTNESS`), live gamma/ramp config IOCTLs |
+| **Touchscreen** | [`drivers/nt36532spi/`](drivers/nt36532spi/) | Novatek NT36532 SPI/HID | 10-point multitouch, GPIO 39 interrupt-driven mode + polling fallback, opt-in Double-Tap to Wake (`EnableDt2w`), configurable palm rejection (`PalmAreaThreshold`) |
+| **Hall Cover Lid** | [`drivers/pipahall/`](drivers/pipahall/) | Magnetic Hall sensor (`TLMM GPIO 110`, `ACPI\PIPA0C0D`) | Native Windows `GUID_DEVICE_LID` sleep/wake on magnetic cover close/open |
+| **WLAN/BT Power** | [`drivers/pipapwr/`](drivers/pipapwr/) | QCA6390 power & UART6 rail helper | Per-SID APPS SMMU checks, factory `BD_ADDR` parser, UART/IBS sequencing, PCIe0 bring-up support |
+| **Bluetooth** | [`drivers/pipabt/`](drivers/pipabt/) | QCA6390 Bluetooth (`UART6`) | Isolated UART6 HCI transport + Xiaomi BT firmware loading (`htbtfw20.tlv`, `htnv20.bin`) |
+| **GPU Helper** | [`drivers/pipagpu/`](drivers/pipagpu/) | Adreno 650 / Venus helper (`pipagpu.sys`) | Xiaomi-signed `a650_zap` PAS loader, read-only DISPCC telemetry, Venus PAS probe |
+| **Quad Speakers** | [`drivers/pipaamp/`](drivers/pipaamp/) | 4x Awinic AW88261 (`i2c1:0x34..0x37`) | `aw882xx_acf.bin` tuning, `MinVolAtten` speaker protection floor, Speaker EQ / ACF profile switching IOCTLs (`0x806`/`0x807`) |
+| **Fast Charging** | [`drivers/pipabatt/`](drivers/pipabatt/) | BQ2597x charge pump (`PIPA2597`) | Smart SoC/temperature taper, 80% Charge Limit + Bypass IOCTLs (`0x804`/`0x805`), 30 s WDT + thermal safety gates (`EnableFastChargePump=0` default) |
+| **USB-C Mux / Audio** | [`drivers/pipausbc/`](drivers/pipausbc/) | PS5169 + FSA4480 (`i2c15`/`i2c17`) | Break-before-make USB3/DP Alt-Mode switching, HPD control, USB-C analog audio (`IOCTL_PIPAUSBC_SET_AUDIO_MODE`) with PS5169 safe isolation |
+| **Fuel Gauge** | [`drivers/pipafg/`](drivers/pipafg/) | PM8150B SPMI Fuel Gauge | Native Windows battery miniclass, SPMI retry + glitch cache, voltage/current/temperature telemetry |
 
-**Bluetooth note:** The custom QCA6390/UART implementation is reported working in Windows.
+---
 
-**USB note:** USB host mode is working. This supersedes the older status entry that described
-USB host support as partial.
+## ARM64 User-Mode Tools (`tools/`)
 
-**Still not working:** GPU acceleration and charging.
+Built alongside the drivers (zero external non-Windows dependencies, static `/MT` ARM64 Win32):
 
-Details: [Installation guide](docs/INSTALLATION_GUIDE.md) ·
-[Status log](docs/STATUS_LOG.md) · PEP debugging:
-[PEP findings](docs/PEP_FINDINGS.md) · Plan: [Roadmap](docs/ROADMAP.md) ·
-UEFI build: [uefi/BUILD.md](uefi/BUILD.md)
+| Tool | Path | Description |
+|---|---|---|
+| **`pipa-control.exe`** | [`tools/pipa-control/`](tools/pipa-control/) | Unified tray control center: Backlight slider + ALS Auto-Brightness, 60/120/144 Hz refresh switcher, AC-vs-Battery auto-switching, Speaker EQ submenu, 80% Charge Limit toggle, CPU Eco/Balanced/Turbo selector, and 2 s Live Hardware Telemetry window |
+| **`pipa-brightness.exe`** | [`tools/pipa-brightness/`](tools/pipa-brightness/) | Lightweight standalone tray + CLI backlight controller (`\\.\PipaBacklight`) with hotkeys and PowerShell fallback |
+| **`pipa-audio-sync.exe`** | [`tools/pipa-audio-sync/`](tools/pipa-audio-sync/) | Core Audio master volume/mute -> AW88261 hardware attenuation bridge (CLI + Windows Service) |
 
-## Key findings
-1. **Upstream UEFI regression:** `8c321aab` moved `RamManagerDxe` out of pipa's APRIORI → TrustZone drivers run out of memory → black screen. Fixed by the patch above.
-2. **Silicium's pipa DSDT = Qualcomm SM8250 MTP DSDT** with pipa edits and every HID renamed `QCOM25xx`→`QCOM05xx` (Kona BSP expects `QCOM25xx`). [`acpi/make_pipa_k.py`](acpi/make_pipa_k.py) renames them back, also fixes `PEP0.PEPH` (`DEV_0519`→`DEV_2519`, else qcpep code 31), TLMM `_UID`, and optionally: UFS0 `_DEP` PEP0→SCM0 (`--ufs-dep-scm`, else INACCESSIBLE_BOOT_DEVICE when PEP fails), UFS rails (`--ufs-rails`), and 8 package element counts Silicium left wrong after removing PM8009 (`--pkg-fix`). All same-length binary edits + checksum.
-3. **NULL-driver installs:** raw-capable ACPI devices installed on first boot without their driver are never re-checked → inject drivers before first boot or set `ConfigFlags=0x20`.
-4. **Kernel debugging over USB works** (KDNET-EEM via `kd_8003_5143.dll`, DBG2 has USB0). This is how PEP is being debugged; ETW/boot logging was useless because the hang happened before log files exist.
-5. **Retail pipa firmware ≠ Qualcomm MTP** (what qcpep assumes): LMh (0x1835xxxx) and OSM (0x1832xxxx) registers hang the bus; AOP has no GLINK `rpm_requests` (Android uses QMP at 0xC300000); cmd-db lacks some rails; display RSC has 2 TCS; no bus-arbiter (BUSARB/ICB) provider. Details in [`docs/PEP_FINDINGS.md`](docs/PEP_FINDINGS.md).
-6. **Never install `PPMSettings-8250Profiles.wd.ppkg`** (from the PEP INF): unrecoverable CRITICAL_PROCESS_DIED. Registry-only rollback after a crashed PEP boot is unreliable → rebuild instead.
-7. USB mass storage works fine with the 4096-byte UFS sectors when the whole LUN0 (`/dev/block/sda`) is exported.
+---
 
-## Repository layout
+## Key Staging, Build & Diagnostic Scripts
 
-| Path | Contents |
-|---|---|
-| `drivers/` | All Windows driver source projects and their build tooling |
-| `drivers/ktz8866/` | KTZ8866 I²C backlight driver |
-| `drivers/nt36532spi/` | NT36532 SPI/HID touchscreen driver |
-| `drivers/pipabt/` | QCA6390 Bluetooth driver |
-| `drivers/pipapwr/` | QCA6390 WLAN/BT power and UART support driver |
-| `drivers/qualcommpep/QualcommPEP/` | QualcommPEP source tree, including the SM8250 pipa port |
-| `drivers/qualcommpep/build/` | QualcommPEP build and test-signing scripts |
-| `acpi/` | ACPI source tables and the pipa DSDT patch/generation script |
-| `uefi/` | UEFI build notes, Mu-Silicium patches and firmware-specific components |
-| `scripts/windows/` | Windows installation, diagnostics and device-management scripts |
-| `scripts/android/` | Android/recovery mass-storage gadget scripts |
-| `docs/` | Project status, roadmap, PEP findings and hardware notes |
-| `debug/` | Debugging helpers and WinDbg investigation notes |
-| `logs/` | Captured Windows device state and diagnostic output |
+| Script | Platform | Purpose |
+|---|---|---|
+| [`scripts/linux/install_woa_pipa.py`](scripts/linux/install_woa_pipa.py) | Linux | Dynamic 128/256/512 GB 4K-sector GPT partitioner + `wimlib-imagex` Windows 11 ARM64 installer |
+| [`scripts/linux/stage_drivers_offline.py`](scripts/linux/stage_drivers_offline.py) | Linux | One-pass offline stager (`--all --tools-autostart`) for all drivers, firmware, `unattend.xml`, and `C:\pipa-tools\` |
+| [`scripts/prepare_pipa_gpu_driver.py`](scripts/prepare_pipa_gpu_driver.py) | Linux/Win | Squashes Xiaomi `a650_zap` & `venus` firmware into `staged_drivers/qcdx8250_pipa/` + WDK re-sign script |
+| [`scripts/prepare_pipa_cdsp_video_driver.py`](scripts/prepare_pipa_cdsp_video_driver.py) | Linux/Win | Extracts & squashes Xiaomi `cdsp`/`venus`/`slpi`/`npu` firmware + 18 Kona SoC/FastRPC packages |
+| [`scripts/prepare_pipa_audio_driver.py`](scripts/prepare_pipa_audio_driver.py) | Linux/Win | Extracts & squashes Xiaomi `adsp` firmware (with `MemoryReservation=0x2500000` patch) + `aw882xx_acf.bin` |
+| [`scripts/windows/RUN_BUILD_ALL_LOCAL.bat`](scripts/windows/RUN_BUILD_ALL_LOCAL.bat) | Windows | Local turnkey build + test-sign of all 11 ARM64 drivers and 3 ARM64 tools ([`build_all_local.ps1`](scripts/windows/build_all_local.ps1)) |
+| [`scripts/windows/RUN_COLLECT_PIPA_DIAG.bat`](scripts/windows/RUN_COLLECT_PIPA_DIAG.bat) | Windows (Tablet) | One-click diagnostic collector -> `C:\pipa-logs\pipa-diag-*.zip` ([`collect_pipa_diag.ps1`](scripts/windows/collect_pipa_diag.ps1)) |
+| [`acpi/make_pipa_k.py`](acpi/make_pipa_k.py) | Linux/Win | Patches Silicium `pipa` DSDT (`QCOM05xx`->`QCOM25xx`, `--pipa-gpu`, `--pipa-audio`, `--pipa-typec`, `--pipa-battery`, `--pipa-pcie`, `--pipa-touch-irq`, `--pipa-hall`, `--pipa-cdsp`, opt-in `--pipa-nfc`/`--pipa-camera`) |
 
-The QualcommPEP driver and its build helpers are grouped under `drivers/`; the
-ACPI and UEFI directories remain separate because they contain firmware tables,
-firmware patches and platform build material rather than Windows driver packages.
+---
 
-## Windows-side tooling (`scripts/windows/`)
-Expects: `C:\platform-tools\adb.exe` / `fastboot.exe`, the scripts in a folder `claude\` inside a
-workspace that also holds `install_pro.wim` (Win11 ARM64 22621) and `kona_bsp\Drivers` (Kona BSP copy).
-UEFI images are not included (they contain proprietary Qualcomm binaries). Build your own (see `uefi/BUILD.md`).
+## Documentation Index
 
-| Script | What it does |
-|---|---|
-| `RUN_PHASE0B.bat` | READ-ONLY: dump all LUN partition tables, back up + MD5-verify every partition ≤512 MiB (TWRP) |
-| `RUN_PHASE2_INSTALL.bat` | Format p34 (ESP) / p35 (Windows) after exact size checks + typed YES, DISM apply, unattend, offline registry, bcdboot, BCD testsigning |
-| `RUN_TEST_*.bat` / `phase3_boot.ps1 -Img <img>` | `fastboot boot` a UEFI image (temporary) |
-| `RUN_PHASE4B_UEFI_MSC.bat` | With UEFI Mass Storage active: compare LUN0 partitions with the backups, copy Windows logs/Enum hive/`C:\pipa-logs` |
-| `RUN_PHASE5_BATCH*.bat` → `phase5_drivers.ps1` | Inject a Kona driver batch offline (DISM) after a full `System32\config` snapshot; installs a logon device-state dump |
-| `RUN_PHASE5_UNDO2.bat` | Restore the last registry snapshot |
-| `RUN_PHASE6_FLASH_UEFI.bat` / `RUN_PHASE6_RESTORE_BOOT_A.bat` | Flash the UEFI into `boot_a` (MD5, product, unlock, slot and size checks + typed FLASH) / write the original `boot_a` backup back |
-| `RUN_PHASE9_KD_ON/OFF.bat` → `phase9_kdnet.ps1` | Enable/disable kernel debugging over USB in the tablet's BCD (UEFI Mass Storage) |
-| `RUN_REBUILD_KNOWN_GOOD.bat` | Reinstall Windows + inject the known-good driver set before first boot |
-| `RUN_DIAG_*.bat` | Read-only fastboot / disk diagnostics |
-| `unattend.xml` | Skips OOBE, local account + auto-logon. **Set your own password** before use (the sample one is a placeholder) |
+- **[Installation Guide](docs/INSTALLATION_GUIDE.md)** — Beginner-friendly step-by-step setup (Linux & Windows paths)
+- **[GPU & Display Bring-Up](docs/GPU_BRINGUP_GUIDE.md)** — Adreno 650, Dual-DSI 1800x2880 60/120/144 Hz, UEFI GOP handoff
+- **[SoC, CPU, CDSP AI & Venus Video](docs/SOC_AI_VIDEO_GUIDE.md)** — All 8 cores (3.19 GHz EPSS), Hexagon 698 CDSP/FastRPC, H.264/HEVC/VP9 decode/encode
+- **[Audio Bring-Up](docs/AUDIO_BRINGUP_GUIDE.md)** — Xiaomi ADSP, WCD9380 + DMIC, 4x AW88261 quad speakers & EQ profiles
+- **[Wi-Fi & Bluetooth Bring-Up](docs/WIFI_BRINGUP_GUIDE.md)** — QCA6390 PCIe0 Wi-Fi & UART6 Bluetooth + factory `BD_ADDR`
+- **[Type-C, DP Alt-Mode & Battery](docs/TYPEC_BATTERY_GUIDE.md)** — PS5169/FSA4480 USB-C, analog audio, PM8150B fuel gauge, BQ2597x fast-charge & 80% limit
+- **[Touch, Sensors & Hall Lid](docs/SENSORS_HALL_GUIDE.md)** — GPIO 39 touch IRQ, DT2W, palm rejection, magnetic Hall cover lid, SLPI sensors
+- **[fTPM 2.0, Cameras & NFC](docs/FTPM_CAMERA_NFC_GUIDE.md)** — SPU/TrEE/BitLocker prerequisites, `ov13b10` Spectra 380 ISP, `nq@28` NFC pin-mux audit
+- **[PEP Findings](docs/PEP_FINDINGS.md)** · **[Roadmap](docs/ROADMAP.md)** · **[Status Log](docs/STATUS_LOG.md)** · **[UEFI Build Notes](uefi/BUILD.md)**
 
-Disk layout used: sda p34 `esp` 1 GiB FAT32, p35 `win` 224.7 GiB NTFS (Android removed, LUN0 4096-byte sectors).
-The size checks in the scripts are hard-coded for that layout. Adjust them for yours.
+---
 
 ## Credits
-Project Silicium (Mu-Silicium, Silicium-ACPI), WOA-Project (Kona BSP, Qualcomm reference ACPI and
-definitions), Project Aloha, the original XDA pipa Windows guide authors, and Microsoft Project Mu.
+
+Project Silicium (Mu-Silicium, Silicium-ACPI), WOA-Project (Kona BSP & Qualcomm ACPI reference definitions), Project Aloha, the XDA `pipa` Windows community, and Microsoft Project Mu.

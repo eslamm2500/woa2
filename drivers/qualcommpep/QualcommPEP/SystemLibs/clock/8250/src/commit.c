@@ -57,14 +57,8 @@ gcc_commit_result_t gcc_verify_retained_vote(const gcc_io_t* io, const gcc_clock
     uint32_t mask;
     if (!io || !io->read32 || !clock ||
         (clock->kind != GCC_KIND_BRANCH && clock->kind != GCC_KIND_VOTE &&
-         clock->kind != GCC_KIND_VIRTUAL && !request_only(clock)))
+         !request_only(clock)))
         return GCC_COMMIT_DECLINED;
-    if (clock->kind == GCC_KIND_VIRTUAL) {
-        if (gcc_readback(io, clock, &a) != GCC_OK || gcc_readback(io, clock, &b) != GCC_OK ||
-            a.cbcr != b.cbcr)
-            return GCC_COMMIT_DECLINED;
-        return GCC_COMMIT_OK;
-    }
     if (gcc_readback(io, clock, &a) != GCC_OK || gcc_readback(io, clock, &b) != GCC_OK ||
         !a.enabled || !b.enabled)
         return GCC_COMMIT_DECLINED;
@@ -176,16 +170,8 @@ gcc_commit_result_t gcc_commit_branch_vote_ex(const gcc_io_t* io, const gcc_cloc
     if (!io || !io->read32 || !io->write32 || !io->barrier || !io->stall_microseconds || !clock ||
         !programmed_hz || (enable != 0 && enable != 1) ||
         (clock->kind != GCC_KIND_BRANCH && clock->kind != GCC_KIND_VOTE &&
-         clock->kind != GCC_KIND_VIRTUAL && !request_only(clock)))
+         !request_only(clock)))
         return GCC_COMMIT_DECLINED;
-
-    if (clock->kind == GCC_KIND_VIRTUAL) {
-        if (gcc_readback(io, clock, &before1) != GCC_OK ||
-            gcc_readback(io, clock, &before2) != GCC_OK || before1.cbcr != before2.cbcr)
-            return GCC_COMMIT_DECLINED;
-        *programmed_hz = 0u;
-        return GCC_COMMIT_OK;
-    }
 
     if (requested_hz && gcc_select_freq(clock, requested_hz, &selected) != GCC_OK)
         return GCC_COMMIT_DECLINED;

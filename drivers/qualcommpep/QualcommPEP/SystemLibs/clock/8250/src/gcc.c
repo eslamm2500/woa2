@@ -100,25 +100,6 @@ int gcc_src_ready(const gcc_io_t* io, uint32_t src_kind)
     uint32_t mode = 0;
     if (src_kind == GCC_SRC_XO)
         return 1;
-    if (src_kind == GCC_SRC_GPLL0_GPU_DIV) {
-        /* GPLL0_OUT_MAIN_DIV is verified by owners_probe(PROBE_GPLL0) on GCC; confirm live GPUCC io. */
-        return rd(io, 0x1004u, &mode) && mode != UINT32_MAX;
-    }
-    if (src_kind == GCC_SRC_GPU_PLL1) {
-        if (!rd(io, 0x100u, &mode))
-            return 0;
-        return (mode & PLL_MODE_LOCK_DET) && (mode & PLL_MODE_OUTCTRL);
-    }
-    if (src_kind == GCC_SRC_DISP_PLL0) {
-        if (!rd(io, 0x0u, &mode))
-            return 0;
-        return (mode & PLL_MODE_LOCK_DET) && (mode & PLL_MODE_OUTCTRL);
-    }
-    if (src_kind == GCC_SRC_DISP_PLL1) {
-        if (!rd(io, 0x1000u, &mode))
-            return 0;
-        return (mode & PLL_MODE_LOCK_DET) && (mode & PLL_MODE_OUTCTRL);
-    }
     if (src_kind != GCC_SRC_GPLL0 && src_kind != GCC_SRC_GPLL4)
         return 0;
     if (!rd(io, src_kind == GCC_SRC_GPLL4 ? gcc_gpll4_mode_offset : gcc_gpll0_mode_offset, &mode))
@@ -274,10 +255,6 @@ gcc_result_t gcc_enable(const gcc_io_t* io, const gcc_clock_t* clock)
             if (r != GCC_OK)
                 return r;
             return wait_gdsc(io, clock->gdscr_offset, 1);
-        case GCC_KIND_VIRTUAL: {
-            uint32_t v = 0u;
-            return rd(io, clock->cbcr_offset, &v) && v != UINT32_MAX ? GCC_OK : GCC_IO_FAILED;
-        }
         default:
             return GCC_UNSUPPORTED;
     }
@@ -329,8 +306,6 @@ gcc_result_t gcc_disable(const gcc_io_t* io, const gcc_clock_t* clock)
             if (!(v & GDSCR_SW_COLLAPSE))
                 return GCC_TIMEOUT;
             return GCC_OK;
-        case GCC_KIND_VIRTUAL:
-            return rd(io, clock->cbcr_offset, &v) && v != UINT32_MAX ? GCC_OK : GCC_IO_FAILED;
         default:
             return GCC_UNSUPPORTED;
     }
@@ -388,14 +363,6 @@ gcc_result_t gcc_readback(const gcc_io_t* io, const gcc_clock_t* clock, gcc_stat
         } else {
             state->enabled = (v & GDSCR_SW_COLLAPSE) ? 0u : 1u;
         }
-        return GCC_OK;
-    }
-    if (clock->kind == GCC_KIND_VIRTUAL) {
-        if (!rd(io, clock->cbcr_offset, &v) || v == UINT32_MAX)
-            return GCC_IO_FAILED;
-        state->cbcr = v;
-        state->on = 1u;
-        state->enabled = 1u;
         return GCC_OK;
     }
     if (!rd(io, clock->cbcr_offset, &v))

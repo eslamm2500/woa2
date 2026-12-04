@@ -439,11 +439,7 @@ static int complete_comp_contract(const res_graph_t* g, const graph_dev_t* d)
     return g && d &&
            (!d->requires_comp_runtime || reviewed_ic_f0(d) ||
             (!strcmp(d->path, "\\_SB.UFS0") && g->ufs_catalog.compiled &&
-             g->native_ufs_owner_epoch && g->native_ufs_owner_epoch == g->backend_binding_serial)
-#if defined(PEP_TARGET_8250)
-            || !strcmp(d->path, "\\_SB.GPU0")
-#endif
-           );
+             g->native_ufs_owner_epoch && g->native_ufs_owner_epoch == g->backend_binding_serial));
 }
 
 int graph_bind_native_ufs_owner(res_graph_t* g, uint64_t epoch, void* ctx,

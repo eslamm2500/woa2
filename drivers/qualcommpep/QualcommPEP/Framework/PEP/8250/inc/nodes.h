@@ -7,7 +7,7 @@
 extern "C" {
 #endif
 
-#define FS_NODE_CLIENTS 40u
+#define FS_NODE_CLIENTS 16u
 #define FS_NODE_NORMAL 1u
 #define FS_NODE_HWCTL 2u
 #define FS_CLIENT_INITIAL 0xffffu

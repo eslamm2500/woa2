@@ -90,179 +90,6 @@ static LONG g_tsens_last_event_high_deci_c;
 static ULONGLONG g_tsens_last_event_tick100ns;
 static tsens_event_t g_tsens_history[TSENS_HISTORY_CAPACITY];
 
-#if defined(PEP_TARGET_8250)
-/* SM8250 TSENS v2 TM register windows (ref_linux/sm8250.dtsi):
- *   TSENS0 TM: 0x0C263000 (16 sensors: 1..4=Silver, 7..9/11..13=Gold, 10/14=Prime)
- *   TSENS1 TM: 0x0C265000 (9 sensors -> global 16..24: 22=CDSP, 24=GPU) */
-#define TSENS8250_TM0_PHYS 0x0C263000LL
-#define TSENS8250_TM1_PHYS 0x0C265000LL
-#define TSENS8250_TM_BYTES 0x200u
-#define TSENS8250_TM0_CNT 16u
-#define TSENS8250_TM1_CNT 9u
-#define TSENS8250_TOTAL_CNT (TSENS8250_TM0_CNT + TSENS8250_TM1_CNT)
-#define TSENS8250_SN_STATUS_OFF 0xA0u
-#define TSENS8250_VALID_BIT (1u << 21)
-
-static volatile LONG g_tsens_hw_ready;
-static PUCHAR g_tsens_tm0;
-static PUCHAR g_tsens_tm1;
-static volatile LONG g_tsens_max_soc_deci_c;
-static volatile LONG g_tsens_domain_temp_deci_c[3];
-static volatile LONG g_tsens_gpu_deci_c;
-static volatile LONG g_tsens_cdsp_deci_c;
-
-static BOOLEAN tsens_hw_read_8250(_In_ ULONG sensor, _Out_ LONG* out_deci_c)
-{
-    PUCHAR base;
-    ULONG idx;
-    ULONG raw;
-    SHORT raw12;
-    LONG deci_c;
-
-    if (!out_deci_c || sensor >= TSENS8250_TOTAL_CNT ||
-        InterlockedCompareExchange(&g_tsens_hw_ready, 0, 0) == 0)
-        return FALSE;
-
-    if (sensor < TSENS8250_TM0_CNT) {
-        base = g_tsens_tm0;
-        idx = sensor;
-    } else {
-        base = g_tsens_tm1;
-        idx = sensor - TSENS8250_TM0_CNT;
-    }
-    if (!base)
-        return FALSE;
-
-    raw = READ_REGISTER_ULONG((volatile ULONG*)(base + TSENS8250_SN_STATUS_OFF + idx * 4u));
-    if (raw == 0xFFFFFFFFu || (raw & TSENS8250_VALID_BIT) == 0u)
-        return FALSE;
-
-    raw12 = (SHORT)(raw & 0x0FFFu);
-    if (raw12 & 0x0800)
-        raw12 |= (SHORT)0xF000;
-    deci_c = (LONG)raw12;
-    if (deci_c < -400 || deci_c > 1500)
-        return FALSE;
-
-    *out_deci_c = deci_c;
-    return TRUE;
-}
-
-static VOID tsens_hw_refresh_summary_8250(_In_ BOOLEAN write_registry)
-{
-    LONG silver = MINLONG, gold = MINLONG, prime = MINLONG;
-    LONG gpu = MINLONG, cdsp = MINLONG, max_soc = MINLONG;
-    ULONG valid_cnt = 0u;
-
-    if (InterlockedCompareExchange(&g_tsens_hw_ready, 0, 0) == 0)
-        return;
-
-    for (ULONG s = 0u; s < TSENS8250_TOTAL_CNT; ++s) {
-        LONG t = 0;
-        if (!tsens_hw_read_8250(s, &t))
-            continue;
-        ++valid_cnt;
-        g_tsens_cache_deci_c[s] = t;
-        g_tsens_cache_valid[s] = 1u;
-        if (t > max_soc)
-            max_soc = t;
-        if (s >= 1u && s <= 4u && t > silver)
-            silver = t;
-        else if (((s >= 7u && s <= 9u) || (s >= 11u && s <= 13u)) && t > gold)
-            gold = t;
-        else if ((s == 10u || s == 14u) && t > prime)
-            prime = t;
-        else if (s == 22u)
-            cdsp = t;
-        else if (s == 24u)
-            gpu = t;
-    }
-
-    if (!valid_cnt)
-        return;
-
-    if (silver != MINLONG)
-        InterlockedExchange(&g_tsens_domain_temp_deci_c[0], silver);
-    if (gold != MINLONG)
-        InterlockedExchange(&g_tsens_domain_temp_deci_c[1], gold);
-    if (prime != MINLONG)
-        InterlockedExchange(&g_tsens_domain_temp_deci_c[2], prime);
-    if (gpu != MINLONG)
-        InterlockedExchange(&g_tsens_gpu_deci_c, gpu);
-    if (cdsp != MINLONG)
-        InterlockedExchange(&g_tsens_cdsp_deci_c, cdsp);
-    if (max_soc != MINLONG) {
-        InterlockedExchange(&g_tsens_max_soc_deci_c, max_soc);
-        g_tsens.temp_deci_c = (max_soc > 0) ? (ULONG)max_soc : 0u;
-    }
-
-    if (write_registry && KeGetCurrentIrql() == PASSIVE_LEVEL) {
-        if (silver != MINLONG)
-            (VOID) registry_set_u_long(L"TsensCpuSilverDeciC", (ULONG)silver);
-        if (gold != MINLONG)
-            (VOID) registry_set_u_long(L"TsensCpuGoldDeciC", (ULONG)gold);
-        if (prime != MINLONG)
-            (VOID) registry_set_u_long(L"TsensCpuPrimeDeciC", (ULONG)prime);
-        if (gpu != MINLONG)
-            (VOID) registry_set_u_long(L"TsensGpuDeciC", (ULONG)gpu);
-        if (cdsp != MINLONG)
-            (VOID) registry_set_u_long(L"TsensCdspDeciC", (ULONG)cdsp);
-        if (max_soc != MINLONG)
-            (VOID) registry_set_u_long(L"TsensMaxSocDeciC", (ULONG)max_soc);
-    }
-}
-
-static VOID tsens_hw_init_8250(VOID)
-{
-    PHYSICAL_ADDRESS pa0, pa1;
-    ULONG valid_cnt = 0u;
-
-    if (registry_query_u_long(L"EnableHwTsens", 1u) == 0u)
-        return;
-
-    pa0.QuadPart = TSENS8250_TM0_PHYS;
-    pa1.QuadPart = TSENS8250_TM1_PHYS;
-    g_tsens_tm0 = (PUCHAR)MmMapIoSpaceEx(pa0, TSENS8250_TM_BYTES, PAGE_READONLY | PAGE_NOCACHE);
-    g_tsens_tm1 = (PUCHAR)MmMapIoSpaceEx(pa1, TSENS8250_TM_BYTES, PAGE_READONLY | PAGE_NOCACHE);
-    if (!g_tsens_tm0 && !g_tsens_tm1)
-        return;
-
-    InterlockedExchange(&g_tsens_hw_ready, 1);
-    for (ULONG s = 0u; s < TSENS8250_TOTAL_CNT; ++s) {
-        LONG t = 0;
-        if (tsens_hw_read_8250(s, &t))
-            ++valid_cnt;
-    }
-    if (!valid_cnt) {
-        InterlockedExchange(&g_tsens_hw_ready, 0);
-        if (g_tsens_tm0) {
-            MmUnmapIoSpace(g_tsens_tm0, TSENS8250_TM_BYTES);
-            g_tsens_tm0 = NULL;
-        }
-        if (g_tsens_tm1) {
-            MmUnmapIoSpace(g_tsens_tm1, TSENS8250_TM_BYTES);
-            g_tsens_tm1 = NULL;
-        }
-        return;
-    }
-    g_tsens.sensor_cnt = TSENS8250_TOTAL_CNT;
-    tsens_hw_refresh_summary_8250(TRUE);
-}
-
-static VOID tsens_hw_deinit_8250(VOID)
-{
-    InterlockedExchange(&g_tsens_hw_ready, 0);
-    if (g_tsens_tm0) {
-        MmUnmapIoSpace(g_tsens_tm0, TSENS8250_TM_BYTES);
-        g_tsens_tm0 = NULL;
-    }
-    if (g_tsens_tm1) {
-        MmUnmapIoSpace(g_tsens_tm1, TSENS8250_TM_BYTES);
-        g_tsens_tm1 = NULL;
-    }
-}
-#endif
-
 EVT_WDF_TIMER tsens_stable_timer_fn;
 EVT_WDF_REQUEST_CANCEL tsens_stable_cancel_fn;
 
@@ -642,21 +469,6 @@ static LONG tsens_get_sensor_temp_deci_c(_In_ ULONG sensor)
     LONG result = tsens_clamp_deci_c(base);
     if (sensor >= RTL_NUMBER_OF(g_tsens_offsets_deci_c))
         return result;
-
-#if defined(PEP_TARGET_8250)
-    {
-        LONG hw_deci_c = 0;
-        if (tsens_hw_read_8250(sensor, &hw_deci_c)) {
-            result = tsens_clamp_deci_c(hw_deci_c);
-            g_tsens_cache_deci_c[sensor] = result;
-            g_tsens_cache_valid[sensor] = 1u;
-            if (result > InterlockedCompareExchange(&g_tsens_max_soc_deci_c, 0, 0))
-                InterlockedExchange(&g_tsens_max_soc_deci_c, result);
-            tsens_track_sensor_sample(sensor, result);
-            return result;
-        }
-    }
-#endif
 
     if (InterlockedCompareExchange(&g_tsens_dsm_package_ready, 0, 0) != 0) {
         BOOLEAN force = (g_tsens_cache_valid[sensor] == 0);
@@ -1176,20 +988,12 @@ NTSTATUS tsens_init_from_dev(_In_ WDFDEVICE dev)
         }
     }
 
-#if defined(PEP_TARGET_8250)
-    tsens_hw_init_8250();
-#endif
-
     return STATUS_SUCCESS;
 }
 
 VOID tsens_deinit(VOID)
 {
     WDFREQUEST req = NULL;
-
-#if defined(PEP_TARGET_8250)
-    tsens_hw_deinit_8250();
-#endif
 
     if (g_tsens_stable_lock) {
         WdfSpinLockAcquire(g_tsens_stable_lock);
@@ -1587,31 +1391,4 @@ NTSTATUS tsens_get_history(_Out_writes_to_(capacity, *cnt) tsens_event_t* events
 
     KeReleaseSpinLock(&g_tsens_trace_lock, irql);
     return STATUS_SUCCESS;
-}
-
-LONG tsens_get_max_soc_deci_c(VOID)
-{
-#if defined(PEP_TARGET_8250)
-    if (InterlockedCompareExchange(&g_tsens_hw_ready, 0, 0) != 0)
-        return InterlockedCompareExchange(&g_tsens_max_soc_deci_c, 0, 0);
-#endif
-    return (LONG)tsens_get_temp_deci_c();
-}
-
-LONG tsens_get_domain_temp_deci_c(_In_ ULONG domain)
-{
-#if defined(PEP_TARGET_8250)
-    if (domain < 3u && InterlockedCompareExchange(&g_tsens_hw_ready, 0, 0) != 0)
-        return InterlockedCompareExchange(&g_tsens_domain_temp_deci_c[domain], 0, 0);
-#else
-    UNREFERENCED_PARAMETER(domain);
-#endif
-    return tsens_get_max_soc_deci_c();
-}
-
-VOID tsens_publish_registry_telemetry(VOID)
-{
-#if defined(PEP_TARGET_8250)
-    tsens_hw_refresh_summary_8250(TRUE);
-#endif
 }

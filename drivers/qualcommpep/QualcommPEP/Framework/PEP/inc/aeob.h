@@ -61,12 +61,6 @@ aeob_status_t aeo_b_visit_dev_d_state(const void* buf, size_t avail_bytes, const
 aeob_status_t aeo_b_visit_comp_f_state(const void* buf, size_t avail_bytes, const char* acpi_path,
                                        uint32_t comp, uint32_t f_state, aeob_action_visitor_t visit,
                                        void* ctx, uint32_t* action_cnt);
-/* phase_mode: 0 = ENTER/flat, 1 = EXIT only, 2 = ENTER+EXIT (validation/inventory). */
-aeob_status_t aeo_b_visit_comp_f_state_phase(const void* buf, size_t avail_bytes,
-                                             const char* acpi_path, uint32_t comp,
-                                             uint32_t f_state, int phase_mode,
-                                             aeob_action_visitor_t visit, void* ctx,
-                                             uint32_t* action_cnt);
 /* callers must validate a complete hardware provider before using any action. parses only
  * a reviewed, already-evaluated aeo_b buf. */
 

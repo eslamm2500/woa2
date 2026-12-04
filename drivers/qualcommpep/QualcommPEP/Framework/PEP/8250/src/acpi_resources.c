@@ -112,12 +112,6 @@ const gdsc_res_t gdscs[] = {
 #if defined(PEP_TARGET_8250)
     {"ufs_phy_gdsc", 0x0B76D452u, 0x77004u, GDSC_RAIL_CX | GDSC_RAIL_MX},
     {"pcie_0_gdsc", 0xC1C9C0D4u, 0x6B004u, GDSC_RAIL_CX | GDSC_RAIL_MX},
-    {"mdss_core_gdsc", 0x00020006u, 0x3000u, GDSC_RAIL_MM | GDSC_RAIL_MX},
-    {"cx_gdsc", 0x00020034u, 0x106Cu, GDSC_RAIL_CX | GDSC_RAIL_MX},
-    {"cx_gdsc_wa_gemnoc", 0x0002003Au, 0x106Cu, GDSC_RAIL_CX | GDSC_RAIL_MX},
-    {"mvsc_gdsc", 0x00020038u, 0xBF8u, GDSC_RAIL_MM | GDSC_RAIL_MX},
-    {"mvs0_gdsc", 0x00020037u, 0xD18u, GDSC_RAIL_MM | GDSC_RAIL_MX},
-    {"mvs1_gdsc", 0x00020039u, 0xD98u, GDSC_RAIL_MM | GDSC_RAIL_MX},
 #else
     {"gcc_ufs_phy_gdsc", 0x0B76D452u, 0x67004u, GDSC_RAIL_CX | GDSC_RAIL_MX},
     {"gcc_pcie_0_gdsc", 0xC1C9C0D4u, 0x6B004u, GDSC_RAIL_CX | GDSC_RAIL_MX},

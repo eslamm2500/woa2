@@ -65,27 +65,11 @@ const oem_power_domain_t oem_power_domains[OEM_POWER_DOMAIN_CNT] = {
 };
 
 static const oem_power_domain_t target_domains[] = {
-    /* SM8250 / Kona DSDT names (exact Linux *-sm8250.c gdscr physical addresses). */
+    /* SM8250 / Kona DSDT names (GCC 0x100000 + Linux gcc-sm8250.c gdscr). */
     {"ufs_phy_gdsc", OEM_UFS_PHY_DOMAIN_ID, UINT64_C(0x00177004)},
-    {"usb30_prim_gdsc", 0x00020029u, UINT64_C(0x0010F004)},
-    {"gcc_usb30_prim_gdsc", 0x00020029u, UINT64_C(0x0010F004)},
     {"pcie_0_gdsc", 0xC1C9C0D4u, UINT64_C(0x0016B004)},
     {"gcc_pcie_0_gdsc", 0xC1C9C0D4u, UINT64_C(0x0016B004)},
     {"gcc_pcie_0_phy_gdsc", 0x2AE8F85Bu, UINT64_C(0x0016C000)},
-    {"disp_cc_mdss_core_gdsc", 0x00020006u, UINT64_C(0x0AF03000)},
-    {"mdss_core_gdsc", 0x00020006u, UINT64_C(0x0AF03000)},
-    {"cx_gdsc", 0x00020034u, UINT64_C(0x03D9106C)},
-    {"cx_gdsc_wa_gemnoc", 0x0002003Au, UINT64_C(0x03D9106C)},
-    {"mvsc_gdsc", 0x00020038u, UINT64_C(0x0ABF0BF8)},
-    {"mvs1c_gdsc", 0x0002003Bu, UINT64_C(0x0ABF0C98)},
-    {"mvs0_gdsc", 0x00020037u, UINT64_C(0x0ABF0D18)},
-    {"mvs1_gdsc", 0x00020039u, UINT64_C(0x0ABF0D98)},
-    /* SM8250 CAMCC GDSCs (0x0AD00000). */
-    {"bps_gdsc", 0x0002003Cu, UINT64_C(0x0AD06004)},
-    {"ipe_0_gdsc", 0x0002003Du, UINT64_C(0x0AD07004)},
-    {"ife_0_gdsc", 0x0002003Eu, UINT64_C(0x0AD09004)},
-    {"ife_1_gdsc", 0x0002003Fu, UINT64_C(0x0AD0A004)},
-    {"titan_top_gdsc", 0x00020040u, UINT64_C(0x0AD0B134)},
 };
 
 int oem_get_power_domain(const char* name, oem_power_domain_t* out)

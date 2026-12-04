@@ -6,8 +6,7 @@
 static uint32_t total(const aeob_validation_t* v)
 {
     return v->clock_cnt + v->bus_cnt + v->gpio_cnt + v->pmic_gpio_cnt + v->pmic_regulator_cnt +
-           v->delay_cnt + v->pstate_adjust_cnt + v->footswitch_cnt + v->npa_res_cnt +
-           v->pmic_wled_cnt + v->pstate_save_cnt + v->pstate_restore_cnt;
+           v->delay_cnt + v->pstate_adjust_cnt + v->footswitch_cnt + v->npa_res_cnt;
 }
 
 static int fail(runtime_desc_info_t* info, aeob_status_t st, aeob_res_failure_t failure,
@@ -148,27 +147,25 @@ int validate_runtime_desc(const void* buf, size_t bytes, runtime_desc_info_t* in
              * validate. */
 
             for (s = 0; s < 32u; ++s) {
-                int found_p = 0;
                 if (!(dev->comp_pstate_sets[c] & (1u << s)))
                     continue;
-                for (p = 0; p < 128u; ++p) {
+                for (p = 0; p < 32u; ++p) {
                     st = aeo_b_validate_molokai_comp_p_state(buf, bytes, path, c, s, p, &v);
-                    if (st == AEO_B_NOT_FOUND)
-                        continue;
+                    if (st == AEO_B_NOT_FOUND) {
+                        if (p == 0u) {
+                            state_name(state, "PSTATE_SET", s, 0, 0);
+                            return fail(info, st, AEO_B_RES_MALFORMED, path, state);
+                        }
+                        break;
+                    }
                     if (st != AEO_B_OK) {
                         state_name(state, "PSTATE_SET", s, p, 1);
                         if (!res_gap(st, v.failure))
                             return fail(info, st, v.failure, path, state);
                         mark_unsupported(dev, st, v.failure, state);
-                        found_p = 1;
                         continue;
                     }
-                    found_p = 1;
                     dev->p_state_actions += total(&v);
-                }
-                if (!found_p) {
-                    state_name(state, "PSTATE_SET", s, 0, 0);
-                    return fail(info, AEO_B_NOT_FOUND, AEO_B_RES_MALFORMED, path, state);
                 }
             }
         }

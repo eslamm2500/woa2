@@ -34,8 +34,7 @@ static int rails_consistent(const fs_gdsc_driver_t* d)
 
 static int supports_hw_control(const fs_gdsc_driver_t* d)
 {
-    return d && (!strcmp(d->domain, clock_ufs_domain) || !strcmp(d->domain, "mvs0_gdsc") ||
-                 !strcmp(d->domain, "mvs1_gdsc"));
+    return d && !strcmp(d->domain, clock_ufs_domain);
 }
 
 static uint32_t decode_action(uint32_t value, uint32_t family)
@@ -44,10 +43,10 @@ static uint32_t decode_action(uint32_t value, uint32_t family)
         return (value & GDSCR_HW_CONTROL) ? FS_ENABLE_HW_CTL : FS_DISABLE_HW_CTL;
     if (value & GDSCR_SW_COLLAPSE)
         return FS_DISABLE;
-    return ((value & GDSCR_PWR_ON) || (value & GDSCR_HW_CONTROL)) ? FS_ENABLE : 0u;
+    return (value & GDSCR_PWR_ON) ? FS_ENABLE : 0u;
 }
 
-static int read_hw_raw(fs_gdsc_driver_t* d, uint32_t family, uint32_t* action)
+static int read_hw(fs_gdsc_driver_t* d, uint32_t family, uint32_t* action)
 {
     uint32_t a, b, observed, vote_a, vote_b;
     if (!action || family > 1u || !owned(d) || !d->clock || !d->io.read32 ||
@@ -77,27 +76,6 @@ static int read_hw_raw(fs_gdsc_driver_t* d, uint32_t family, uint32_t* action)
         return 0;
     *action = observed;
     return 1;
-}
-
-static int read_hw(fs_gdsc_driver_t* d, uint32_t family, uint32_t* action)
-{
-    uint32_t raw = 0u;
-    if (!read_hw_raw(d, family, &raw))
-        return 0;
-    if (!family && d->keep_on && d->keep_on_off) {
-        if (raw != FS_ENABLE)
-            return 0;
-        *action = FS_DISABLE;
-        return 1;
-    }
-    *action = raw;
-    return 1;
-}
-
-void fs_gdsc_set_keep_on(fs_gdsc_driver_t* driver, uint8_t keep_on)
-{
-    if (driver)
-        driver->keep_on = keep_on ? 1u : 0u;
 }
 
 static int verify_hw(fs_gdsc_driver_t* d, uint32_t action)
@@ -179,29 +157,15 @@ static int node_apply(void* ctx, const char* domain, uint64_t epoch, uint32_t ac
     if (action > 2u) {
         if (!apply_hw_control(d, action))
             goto lost;
-    } else if (action == FS_DISABLE && d->keep_on) {
-        uint32_t raw = 0u;
-        if (read_hw_raw(d, 0u, &raw) && raw == FS_ENABLE) {
-            d->keep_on_off = 1u;
-            if (!verify_hw(d, action))
-                goto lost;
-        } else {
-            gcc_result_t result = gcc_disable(&d->io, d->clock);
-            d->keep_on_off = 0u;
-            if (result != GCC_OK || !verify_hw(d, action))
-                goto lost;
-        }
     } else {
-        gcc_result_t result;
-        d->keep_on_off = 0u;
-        result = action == 1u ? gcc_enable(&d->io, d->clock) : gcc_disable(&d->io, d->clock);
+        gcc_result_t result =
+            action == 1u ? gcc_enable(&d->io, d->clock) : gcc_disable(&d->io, d->clock);
         if (result != GCC_OK || !verify_hw(d, action))
             goto lost;
     }
     normal = action < 3u ? action : d->effective_action;
     hardware = action > 2u ? action : d->effective_hw_action;
-    if (!enabling && !(d->keep_on && d->keep_on_off) && d->requires_rails && d->rails_held &&
-        normal != 1u && hardware != 3u) {
+    if (!enabling && d->requires_rails && d->rails_held && normal != 1u && hardware != 3u) {
         if (!owned(d) || !d->rails.release_votes(d->rails.ctx, d->domain, d->epoch))
             goto lost;
         d->rails_held = 0u;

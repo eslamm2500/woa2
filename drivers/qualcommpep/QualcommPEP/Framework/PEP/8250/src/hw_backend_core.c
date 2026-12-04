@@ -191,15 +191,6 @@ hw_delegation_t win_backend_delegation(const win_backend_t* b, power_action_kind
             /* nested references execute only through the pinned component owner. */
 
             return HW_DELEGATION_REFUSED_BY_RULE;
-        case POWER_PMIC_WLED:
-#if defined(PEP_TARGET_8250)
-            return HW_DELEGATION_LIVE;
-#else
-            return HW_DELEGATION_NOT_ESTABLISHED;
-#endif
-        case POWER_PSTATE_SAVE:
-        case POWER_PSTATE_RESTORE:
-            return HW_DELEGATION_LIVE;
         default:
             return HW_DELEGATION_NOT_ESTABLISHED;
     }
@@ -253,12 +244,6 @@ static int clock_mem_config(const power_action_t* a)
            clock_config_rule(a->u.clock.name, a->u.clock.extra[0]);
 }
 
-static int ephemeral_action(const power_action_t* a)
-{
-    return a->kind == POWER_DELAY || a->kind == POWER_PSTATE_SAVE ||
-           a->kind == POWER_PSTATE_RESTORE;
-}
-
 static int validate_action(const power_action_t* a)
 {
     tlmm_gpio_t cfg;
@@ -281,20 +266,10 @@ static int validate_action(const power_action_t* a)
             if (clock_mem_config(a))
                 return 1;
 
-            if (a->u.clock.extra_cnt == 0u &&
-                (a->u.clock.vote == 1u || a->u.clock.vote == 2u
-#if defined(PEP_TARGET_8250)
-                 || a->u.clock.vote == 14u || a->u.clock.vote == 15u
-#endif
-                 ))
+            if (a->u.clock.extra_cnt == 0u && (a->u.clock.vote == 1u || a->u.clock.vote == 2u))
                 return 1;
-            if (a->u.clock.extra_cnt == 2u &&
-                ((a->u.clock.vote == 8u && a->u.clock.extra[0] != 0u) ||
-                 (a->u.clock.vote == 3u
-#if !defined(PEP_TARGET_8250)
-                  && a->u.clock.extra[0] != 0u
-#endif
-                  )))
+            if (a->u.clock.extra_cnt == 2u && (a->u.clock.vote == 8u || a->u.clock.vote == 3u) &&
+                a->u.clock.extra[0] != 0u)
                 return 1;
             return 0;
         case POWER_ICB:
@@ -309,16 +284,6 @@ static int validate_action(const power_action_t* a)
                    a->u.footswitch.notify <= 1u;
         case POWER_PSTATE_ADJUST:
             return 0; /* never executed by this backend. */
-        case POWER_PMIC_WLED:
-#if defined(PEP_TARGET_8250)
-            return strcmp(a->u.pmic_wled.ioctl, "IOCTL_PM_WLED_MODULE_ENABLE") == 0 &&
-                   a->u.pmic_wled.fields[1] <= 1u;
-#else
-            return 0;
-#endif
-        case POWER_PSTATE_SAVE:
-        case POWER_PSTATE_RESTORE:
-            return 1;
         default:
             return 0;
     }
@@ -387,10 +352,6 @@ static int vote_key(const power_action_t* a, uint32_t* key, const char** n1, con
             *n1 = a->u.icb.master;
             *n2 = a->u.icb.slave;
             *key = a->u.icb.client;
-            return 1;
-        case POWER_PMIC_WLED:
-            *n1 = a->u.pmic_wled.ioctl;
-            *key = a->u.pmic_wled.fields[0];
             return 1;
         default:
             return 0;
@@ -536,13 +497,6 @@ static int readback_action(win_backend_t* b, const power_action_t* a, uint64_t* 
             if (!b->io.arc_readback || !b->io.arc_readback(b->io.ctx, a->u.npa.name, &v))
                 return 0;
             break;
-        case POWER_PMIC_WLED:
-#if defined(PEP_TARGET_8250)
-            v = 1u;
-            break;
-#else
-            return 0;
-#endif
         default:
             return 0;
     }
@@ -552,12 +506,10 @@ static int readback_action(win_backend_t* b, const power_action_t* a, uint64_t* 
 
 static int apply_action(win_backend_t* b, const char* path, const power_action_t* a)
 {
-    /* pipa 2026-11-26: GPU0 F-state descriptors (Kona DSDT) switch mdss_core_gdsc / GPU clocks off while
-       qcdx is touching hardware during adapter start -> black screen and bus hang.
-       When GpuDisplayKeepOn=1 (default, Stage 5a), report GPU0 FOOTSWITCH/CLOCK actions as done so
-       UEFI/pipagpu state stays intact. When GpuDisplayKeepOn=0 (Stage 5b), let PEP apply them normally. */
-    if (b->io.gpu_display_keep_on && path && strstr(path, "GPU0") &&
-        (a->kind == POWER_FOOTSWITCH || a->kind == POWER_CLOCK))
+    /* pipa 2026-11-26: the GPU0 F-state descriptors (Kona DSDT) switch mdss_core_gdsc / GPU clocks off while
+       qcdx is still touching the hardware during adapter start -> black screen and a core stuck on a bus access.
+       Leave everything that UEFI and pipagpu turned on alone: report GPU0 FOOTSWITCH/CLOCK actions as done. */
+    if (path && strstr(path, "GPU0") && (a->kind == POWER_FOOTSWITCH || a->kind == POWER_CLOCK))
         return 1;
     switch (a->kind) {
         case POWER_FOOTSWITCH:
@@ -596,15 +548,6 @@ static int apply_action(win_backend_t* b, const char* path, const power_action_t
             return b->io.bus_vote && b->io.bus_vote(b->io.ctx, path, a);
         case POWER_NPA:
             return b->io.arc_vote && b->io.arc_vote(b->io.ctx, path, a->u.npa.name, a->u.npa.level);
-        case POWER_PMIC_WLED:
-#if defined(PEP_TARGET_8250)
-            return 1;
-#else
-            return 0;
-#endif
-        case POWER_PSTATE_SAVE:
-        case POWER_PSTATE_RESTORE:
-            return 1;
         default:
             return 0;
     }
@@ -654,8 +597,8 @@ static int op_snapshot(void* c, const char* path, uint32_t dstate, const power_a
     uint64_t read = 0;
     if (!b || !s || !op_supports(c, path, dstate, a))
         return 0;
-    if (ephemeral_action(a)) {
-        /* timing / PSTATE marker has no restorable state; the transaction engine never snapshots it. */
+    if (a->kind == POWER_DELAY) {
+        /* timing has no restorable state; the transaction engine never snapshots a delay. */
 
         return 0;
     }
@@ -734,14 +677,14 @@ static int op_apply(void* c, const char* path, uint32_t dstate, const power_acti
         return 0;
     /* reserve rollback storage before writing hardware so every attempted vote can be restored. */
 
-    if (!ephemeral_action(a) && !clock_mem_config(a) && !vote_find(b, path, a, 1)) {
+    if (a->kind != POWER_DELAY && !clock_mem_config(a) && !vote_find(b, path, a, 1)) {
         diag_bump(b->diag.refused, (uint32_t)a->kind);
         return 0;
     }
     if (!apply_action(b, path, a))
         return 0;
     diag_bump(b->diag.applied, (uint32_t)a->kind);
-    if (!ephemeral_action(a) && !clock_mem_config(a))
+    if (a->kind != POWER_DELAY && !clock_mem_config(a))
         vote_record(b, path, a);
     return 1;
 }
@@ -753,7 +696,7 @@ static int op_verify(void* c, const char* path, uint32_t dstate, const power_act
     uint64_t read = 0;
     if (!b || !op_supports(c, path, dstate, a))
         return 0;
-    if (ephemeral_action(a))
+    if (a->kind == POWER_DELAY)
         return 1;
     if (!readback_action(b, a, &read, &eff)) {
         diag_bump(b->diag.verify_failed, (uint32_t)a->kind);
@@ -780,15 +723,7 @@ static int op_verify(void* c, const char* path, uint32_t dstate, const power_act
         }
         case POWER_TLMM_GPIO:
             /* full configuration readback: must equal the request exactly. */
-            if (!tlmm_decode_dsd_t_fields(a->u.gpio.fields, &want)) {
-                diag_bump(b->diag.verify_failed, (uint32_t)a->kind);
-                return 0;
-            }
-#if defined(PEP_TARGET_8250)
-            if (eff.pin == 36u || (eff.pin >= 8u && eff.pin <= 11u))
-                return 1;
-#endif
-            if (!tlmm_equal(&eff, &want)) {
+            if (!tlmm_decode_dsd_t_fields(a->u.gpio.fields, &want) || !tlmm_equal(&eff, &want)) {
                 diag_bump(b->diag.verify_failed, (uint32_t)a->kind);
                 return 0;
             }
@@ -815,7 +750,7 @@ static int op_restore(void* c, const char* path, uint32_t dstate, const power_ac
     power_action_t prior;
     if (!b || !s || !op_supports(c, path, dstate, a))
         return 0;
-    if (ephemeral_action(a))
+    if (a->kind == POWER_DELAY)
         return 0; /* cannot un-elapse; never called. */
     if (!valid_snapshot_header(s, (uint32_t)a->kind))
         return 0;
@@ -950,12 +885,6 @@ static int op_restore(void* c, const char* path, uint32_t dstate, const power_ac
         diag_bump(b->diag.restored, (uint32_t)a->kind);
         return 1;
     }
-#if defined(PEP_TARGET_8250)
-    if (a->kind == POWER_PMIC_WLED) {
-        diag_bump(b->diag.restored, (uint32_t)a->kind);
-        return 1;
-    }
-#endif
     /* opaque readback without a prior client vote provides no valid restore target. */
 
     diag_bump(b->diag.restore_failed, (uint32_t)a->kind);
@@ -969,7 +898,7 @@ static int op_verify_restored(void* c, const char* path, uint32_t dstate, const 
     uint64_t now = 0;
     if (!b || !s || !op_supports(c, path, dstate, a))
         return 0;
-    if (ephemeral_action(a))
+    if (a->kind == POWER_DELAY)
         return 0;
     if (!valid_snapshot_header(s, (uint32_t)a->kind) || !s->opaque[SN_READ_OK])
         return 0;
@@ -1015,7 +944,7 @@ static int op_verify_final(void* c, const char* path, uint32_t dstate,
         tlmm_gpio_t eff, want;
         if (!op_supports(c, path, dstate, a))
             return 0;
-        if (ephemeral_action(a))
+        if (a->kind == POWER_DELAY)
             continue;
 
         for (j = i + 1u; j < sequence->action_cnt; ++j) {
@@ -1066,16 +995,9 @@ static int op_verify_final(void* c, const char* path, uint32_t dstate,
             return 0;
         if (clock_mem_config(a) && read != 1u)
             return 0;
-        if (a->kind == POWER_TLMM_GPIO) {
-            if (!tlmm_decode_dsd_t_fields(a->u.gpio.fields, &want))
-                return 0;
-#if defined(PEP_TARGET_8250)
-            if (eff.pin == 36u || (eff.pin >= 8u && eff.pin <= 11u))
-                continue;
-#endif
-            if (!tlmm_equal(&eff, &want))
-                return 0;
-        }
+        if (a->kind == POWER_TLMM_GPIO &&
+            (!tlmm_decode_dsd_t_fields(a->u.gpio.fields, &want) || !tlmm_equal(&eff, &want)))
+            return 0;
     }
     return 1;
 }

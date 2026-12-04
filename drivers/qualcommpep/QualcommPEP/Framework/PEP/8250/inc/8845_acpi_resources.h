@@ -34,7 +34,6 @@ typedef struct {
 
 #define GDSC_RAIL_CX 1u
 #define GDSC_RAIL_MX 2u
-#define GDSC_RAIL_MM 4u
 extern const gdsc_res_t gdscs[];
 extern const unsigned int gdsc_cnt;
 const gdsc_res_t* lookup_gdsc(const char* name);

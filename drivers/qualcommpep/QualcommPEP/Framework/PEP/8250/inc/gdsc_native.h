@@ -45,8 +45,6 @@ typedef struct fs_gdsc_driver {
     fs_nodes_t npa;
     uint8_t bound;
     uint8_t quarantined;
-    uint8_t keep_on;
-    uint8_t keep_on_off;
 } fs_gdsc_driver_t;
 
 /* Domain IDs are opaque BSP identifiers. The mapped controller and GDSCR must match
@@ -73,7 +71,6 @@ int fs_gdsc_init_window_with_rails(fs_gdsc_driver_t* driver, const gcc_io_t* io,
                                    const fs_gdsc_rail_provider_t* rails);
 int fs_gdsc_provider(fs_gdsc_driver_t* driver, fs_factory_provider_t* provider);
 int fs_gdsc_read(fs_gdsc_driver_t* driver, uint32_t family, uint32_t* action);
-void fs_gdsc_set_keep_on(fs_gdsc_driver_t* driver, uint8_t keep_on);
 #ifdef __cplusplus
 }
 #endif

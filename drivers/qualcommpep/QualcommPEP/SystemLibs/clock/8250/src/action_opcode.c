@@ -14,12 +14,6 @@ int decode_clock_opcode(const power_action_t* action, clock_opcode_t* decoded)
         decoded->kind = action->u.clock.vote == 1u ? CLOCK_OP_ENABLE : CLOCK_OP_DISABLE;
         return 1;
     }
-    if (action->u.clock.extra_cnt == 0u &&
-        (action->u.clock.vote == 14u || action->u.clock.vote == 15u)) {
-        decoded->kind =
-            action->u.clock.vote == 14u ? CLOCK_OP_RESET_ASSERT : CLOCK_OP_RESET_DEASSERT;
-        return 1;
-    }
     /* the supplied Molokai BSMD packages carry exactly two parameters for this opcode.
      * established native scalar request ordering, but this decoder alone does not execute or
      * verify hardware. */

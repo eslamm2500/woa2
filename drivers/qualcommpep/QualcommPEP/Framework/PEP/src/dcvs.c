@@ -1,5 +1,5 @@
 #if defined(PEP_TARGET_8250)
-#define PEP_CPU_DEFAULT_ENABLE 0u /* SM8250: EPSS DVFS (0x18591000) opt-in via CpuPerformanceEnable=1 */
+#define PEP_CPU_DEFAULT_ENABLE 0u /* SM8250: no SCMI/CPUCP; CPU perf/idle off unless opted in */
 #else
 #define PEP_CPU_DEFAULT_ENABLE 1u
 #endif
@@ -310,37 +310,16 @@ NTSTATUS dcvs_get_perf_table(ULONG* frequencies, ULONG capacity, ULONG* count)
     return STATUS_SUCCESS;
 }
 
-NTSTATUS dcvs_set_perf_profile(ULONG profile)
-{
-    if (profile > 2u)
-        return STATUS_INVALID_PARAMETER;
-    molokai_transport_set_profile(profile);
-    if (KeGetCurrentIrql() == PASSIVE_LEVEL)
-        (VOID) registry_set_u_long(L"CpuPerfProfile", profile);
-    return STATUS_SUCCESS;
-}
-
-ULONG dcvs_get_perf_profile(VOID)
-{
-    return molokai_transport_get_profile();
-}
-
 NTSTATUS dcvs_set_policy(ULONG flags, ULONG selection, ULONG thermal_selection, ULONG hot,
                          ULONG critical, ULONG hot_cap, ULONG critical_cap)
 {
+    UNREFERENCED_PARAMETER(flags);
+    UNREFERENCED_PARAMETER(selection);
     UNREFERENCED_PARAMETER(thermal_selection);
     UNREFERENCED_PARAMETER(hot);
     UNREFERENCED_PARAMETER(critical);
     UNREFERENCED_PARAMETER(hot_cap);
     UNREFERENCED_PARAMETER(critical_cap);
-#if defined(PEP_TARGET_8250)
-    /* Bit 0x100 in flags updates the SM8250 EPSS power profile (0=Eco, 1=Balanced, 2=Turbo). */
-    if (flags & 0x100u)
-        return dcvs_set_perf_profile(selection);
-#else
-    UNREFERENCED_PARAMETER(flags);
-    UNREFERENCED_PARAMETER(selection);
-#endif
     /* Voltage sequencing and thermal limits remain firmware responsibilities. */
     return STATUS_NOT_SUPPORTED;
 }

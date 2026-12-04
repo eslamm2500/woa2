@@ -1,15 +1,12 @@
 #include "perf_desc.h"
 #include <string.h>
 
-static uint32_t bits_mask(aeob_pstate_mask_t m)
+static uint32_t bits(uint32_t mask)
 {
-    uint32_t w, cnt = 0u;
-    for (w = 0u; w < AEOB_PSTATE_WORDS; ++w) {
-        uint32_t mask = m.words[w];
-        while (mask) {
-            cnt += mask & 1u;
-            mask >>= 1u;
-        }
+    uint32_t cnt = 0u;
+    while (mask) {
+        cnt += mask & 1u;
+        mask >>= 1u;
     }
     return cnt;
 }
@@ -34,17 +31,16 @@ int po_fx_catalog_bind(pofx_perf_catalog_t* catalog, const program_idx_t* idx, u
     for (c = 0; c < components; ++c) {
         uint32_t mask = idx->p_state_set_mask[c];
         for (s = 0; s < 32u; ++s) {
-            aeob_pstate_mask_t states = idx->p_state_mask[c][s];
-            int any = AEOB_PSTATE_ANY(states);
-            if ((any && !(mask & (UINT32_C(1) << s))) ||
-                (!any && (mask & (UINT32_C(1) << s))))
+            uint32_t states = idx->p_state_mask[c][s];
+            if ((states && !(mask & (UINT32_C(1) << s))) ||
+                (!states && (mask & (UINT32_C(1) << s))))
                 goto fail;
             if (!(mask & (UINT32_C(1) << s)))
                 continue;
             {
                 uint32_t o = catalog->set_cnt[c]++;
                 catalog->set_selector[c][o] = (uint8_t)s;
-                catalog->state_cnt[c][o] = (uint8_t)bits_mask(states);
+                catalog->state_cnt[c][o] = (uint8_t)bits(states);
             }
         }
     }
@@ -95,7 +91,7 @@ int po_fx_catalog_validate(const pofx_perf_catalog_t* catalog, const program_idx
             catalog->idx.p_state_set_mask[c] != idx->p_state_set_mask[c])
             return 0;
         for (s = 0; s < 32u; ++s)
-            if (!AEOB_PSTATE_EQ(catalog->idx.p_state_mask[c][s], idx->p_state_mask[c][s]))
+            if (catalog->idx.p_state_mask[c][s] != idx->p_state_mask[c][s])
                 return 0;
     }
     return 1;

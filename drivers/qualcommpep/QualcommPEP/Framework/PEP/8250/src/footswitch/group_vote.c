@@ -64,7 +64,7 @@ power_result_t group_vote_transition(group_vote_t* s, const power_pstate_program
     memset(trace, 0, sizeof(*trace));
     trace->failure_idx = UINT32_MAX;
     if (!s || !program || !live(s) || s->busy || program->comp != s->comp ||
-        program->set != s->set || program->state >= 128u ||
+        program->set != s->set || program->state >= 32u ||
         program->resources.target_d_state != program->state || !program->resources.action_cnt ||
         program->resources.action_cnt > POWER_MAX_ACTIONS ||
         strcmp(program->resources.dev_path, s->dev_path))

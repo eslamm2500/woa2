@@ -1,5 +1,5 @@
 #if defined(PEP_TARGET_8250)
-#define PEP_CPU_DEFAULT_ENABLE 0u /* SM8250: PSCI/LPM CPU idle opt-in via CpuIdleEnable=1 */
+#define PEP_CPU_DEFAULT_ENABLE 0u /* SM8250: no SCMI/CPUCP; CPU perf/idle off unless opted in */
 #else
 #define PEP_CPU_DEFAULT_ENABLE 1u
 #endif
@@ -125,23 +125,6 @@ NTSTATUS lpi_firmware_init(WDFDEVICE device)
     InterlockedExchange(&firmware_ready, 0);
     if (!hw_backend_ready())
         return STATUS_DEVICE_NOT_READY;
-#if defined(PEP_TARGET_8250)
-    /* On SM8250, per-core PSCI idle states (CpuIdleEnable=1) are independent of platform/S0ix
-     * coordinated sleep (CpuPlatformIdleEnable=1, default 0). Kona DSDT lacks 8845 LPI _DSM,
-     * so bind RPMh sleep/wake sets directly when platform idle is explicitly enabled. */
-    if (registry_query_u_long(L"CpuPlatformIdleEnable", 0u) == 0u) {
-        InterlockedExchange(&firmware_initialized, 1);
-        return STATUS_SUCCESS;
-    }
-    status = acpi_lpi_init(device);
-    InterlockedExchange(&firmware_initialized, 1);
-    if (NT_SUCCESS(status))
-        TraceEvents(TRACE_LEVEL_INFORMATION, TRACE_PPM, "lpi: firmware initialization acknowledged");
-    status = hw_backend_win_sleep_bind(device);
-    if (NT_SUCCESS(status))
-        InterlockedExchange(&firmware_ready, 1);
-    return status;
-#else
     status = acpi_lpi_init(device);
     if (NT_SUCCESS(status)) {
         InterlockedExchange(&firmware_initialized, 1);
@@ -151,7 +134,6 @@ NTSTATUS lpi_firmware_init(WDFDEVICE device)
             InterlockedExchange(&firmware_ready, 1);
     }
     return status;
-#endif
 }
 
 VOID lpi_firmware_resume(WDFDEVICE device)

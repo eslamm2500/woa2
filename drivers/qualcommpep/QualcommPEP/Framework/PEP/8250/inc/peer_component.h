@@ -5,7 +5,6 @@
 
 #include "state_txn.h"
 #include "runtime_res.h"
-#include "aeob_idx.h"
 #ifdef __cplusplus
 extern "C" {
 #endif
@@ -18,7 +17,6 @@ typedef struct peer_comp {
     uint64_t compiled_sequence_fingerprint;
     uint8_t valid;
     uint8_t quarantined;
-    program_idx_t scratch_idx;
 } peer_comp_t;
 
 /* the desc info must be validated against the very same bytes, not obtained from a

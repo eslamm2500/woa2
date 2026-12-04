@@ -1943,14 +1943,8 @@ ULONG_PTR pep_prepare_runtime_comp(pep_prepare_dev_t* p, const char* path)
         KeGetCurrentIrql() != PASSIVE_LEVEL)
         return 1;
     for (i = 0u; i < g_molokai_dpm_authoritative_graph->dev_cnt; ++i)
-        if (!strcmp(path, g_molokai_dpm_authoritative_graph->devices[i].path)) {
-#if defined(PEP_TARGET_8250)
-            if (!strcmp(path, "\\_SB.GPU0") &&
-                g_molokai_dpm_authoritative_graph->devices[i].requires_comp_runtime)
-                break;
-#endif
+        if (!strcmp(path, g_molokai_dpm_authoritative_graph->devices[i].path))
             return 1;
-        }
     status = runtime_comp_res_copy(path, NULL, 0u, &bytes);
     if (status != STATUS_BUFFER_TOO_SMALL || !bytes || bytes > AEOB_MAX_SIZE)
         return 1;

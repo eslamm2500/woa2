@@ -24,7 +24,7 @@ typedef struct pofx_required_catalog {
     uint32_t comp_mask;
     uint32_t set_masks[32];
     uint32_t f_state_masks[32];
-    aeob_pstate_mask_t p_state_masks[32][32];
+    uint32_t p_state_masks[32][32];
     uint8_t bound;
 } pofx_required_catalog_t;
 

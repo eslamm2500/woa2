@@ -88,7 +88,7 @@ static int resolve_pstate(const graph_desc_t* descriptors, uint32_t cnt, const c
                           uint32_t set, uint32_t state, power_pstate_program_t* program)
 {
     uint32_t comp, i, found = 0u;
-    if (set >= 32u || state >= 128u)
+    if (set >= 32u || state >= 32u)
         return 0;
     for (comp = 0u; comp < 32u; ++comp)
         for (i = 0u; i < cnt; ++i) {

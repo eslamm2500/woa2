@@ -4,11 +4,7 @@
 #include <stddef.h>
 #include <stdint.h>
 
-#if defined(PEP_TARGET_8250)
-#define BWMON_COUNT 2u
-#else
 #define BWMON_COUNT 3u
-#endif
 #define BWMON_SAVED_REGS 12u
 #define LAGG_CPUS 8u
 #define BWMON_MAX_REQUESTS 2u

@@ -28,11 +28,7 @@ typedef struct gcc_freq {
 #define GCC_SRC_XO 0u
 #define GCC_SRC_GPLL0 1u
 #define GCC_SRC_GPLL4 2u /* firmware-defined UFS 403 MHz src. */
-#define GCC_SRC_GPLL0_GPU_DIV 3u
-#define GCC_SRC_GPU_PLL1 4u
-#define GCC_SRC_DISP_PLL0 5u
-#define GCC_SRC_DISP_PLL1 6u
-#define GCC_SRC_OTHER 7u /* never selected by this core. */
+#define GCC_SRC_OTHER 3u /* never selected by this core. */
 
 typedef struct gcc_domain {
     const char* name;
@@ -58,16 +54,12 @@ typedef struct gcc_domain {
 #define GCC_KIND_REQ 4u
 /* The consumer controls the source; verify the shared request without waiting for CLK_ON. */
 #define GCC_KIND_VOTE_REQ 5u
-/* SM8150 legacy DSDT alias backed cleanly by live controller MMIO verification. */
-#define GCC_KIND_VIRTUAL 6u
 
 #define CLOCK_CTL_GCC 0u
 #define CLOCK_CTL_GPUCC 1u
 #define CLOCK_CTL_DISPCC 2u
 #define CLOCK_CTL_TCSR 3u
-#define CLOCK_CTL_VIDEOCC 4u
-#define CLOCK_CTL_CAMCC 5u
-#define CLOCK_CTL_COUNT 6u
+#define CLOCK_CTL_COUNT 4u
 
 typedef struct gcc_clock {
     const char* name;

@@ -15,8 +15,7 @@ int ufs_catalog_verify_pinned_desc(const ufs_catalog_t* authoritative, const voi
         idx->comp_mask != 1u || idx->f_state_mask[0] != 3u || idx->p_state_set_mask[0] != 7u)
         return 0;
     for (set = 0u; set < UFS_PSTATE_SETS; ++set)
-        if (idx->p_state_mask[0][set].words[0] != 3u || idx->p_state_mask[0][set].words[1] ||
-            idx->p_state_mask[0][set].words[2] || idx->p_state_mask[0][set].words[3])
+        if (idx->p_state_mask[0][set] != 3u)
             return 0;
     if (!ufs_catalog_compile(candidate, desc, bytes))
         return 0;

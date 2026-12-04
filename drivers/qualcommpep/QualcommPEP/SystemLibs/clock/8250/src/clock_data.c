@@ -1,5 +1,5 @@
-/* SM8250 GCC/GPUCC/DISPCC/VIDEOCC data generated from Linux drivers/clk/qcom/*-sm8250.c (gen_gcc.py).
- * Non-DFS RCG domains are READ_ONLY except UFS/USB/PCIe-aux/gpu_cc_gmu/disp_cc_mdss_{mdp,rot}. */
+/* SM8250 GCC data generated from Linux drivers/clk/qcom/gcc-sm8250.c (tools gen_gcc.py).
+ * RCG domains are READ_ONLY (rate left as UEFI set it) except the non-DFS UFS/USB/PCIe-aux/SDCC2 domains in WRITABLE. */
 #include "gcc.h"
 
 const gcc_freq_t gcc_freqs[] = {
@@ -34,57 +34,39 @@ const gcc_freq_t gcc_freqs[] = {
     {9600000u, 0u, 4u, 0u, 0u, 255u, 0u}, /* gcc_pcie_1_aux_clk_src P_BI_TCXO */
     {19200000u, 0u, 2u, 0u, 0u, 255u, 0u}, /* gcc_pcie_1_aux_clk_src P_BI_TCXO */
     {19200000u, 0u, 2u, 0u, 0u, 255u, 0u}, /* gcc_usb3_sec_phy_aux_clk_src P_BI_TCXO */
-    {19200000u, 0u, 2u, 0u, 0u, 255u, 0u}, /* gpu_cc_gmu_clk_src P_BI_TCXO */
-    {200000000u, 6u, 3u, 0u, 0u, 255u, 3u}, /* gpu_cc_gmu_clk_src P_GPLL0_OUT_MAIN_DIV */
-    {500000000u, 3u, 2u, 0u, 0u, 255u, 4u}, /* gpu_cc_gmu_clk_src P_GPU_CC_PLL1_OUT_MAIN */
-    {19200000u, 0u, 2u, 0u, 0u, 255u, 0u}, /* disp_cc_mdss_mdp_clk_src P_BI_TCXO */
-    {85714288u, 4u, 14u, 0u, 0u, 255u, 6u}, /* disp_cc_mdss_mdp_clk_src P_DISP_CC_PLL1_OUT_MAIN */
-    {100000000u, 4u, 12u, 0u, 0u, 255u, 6u}, /* disp_cc_mdss_mdp_clk_src P_DISP_CC_PLL1_OUT_MAIN */
-    {150000000u, 4u, 8u, 0u, 0u, 255u, 6u}, /* disp_cc_mdss_mdp_clk_src P_DISP_CC_PLL1_OUT_MAIN */
-    {171428571u, 4u, 7u, 0u, 0u, 255u, 6u}, /* disp_cc_mdss_mdp_clk_src P_DISP_CC_PLL1_OUT_MAIN */
-    {200000000u, 4u, 6u, 0u, 0u, 255u, 6u}, /* disp_cc_mdss_mdp_clk_src P_DISP_CC_PLL1_OUT_MAIN */
-    {300000000u, 4u, 4u, 0u, 0u, 255u, 6u}, /* disp_cc_mdss_mdp_clk_src P_DISP_CC_PLL1_OUT_MAIN */
-    {345000000u, 1u, 8u, 0u, 0u, 255u, 5u}, /* disp_cc_mdss_mdp_clk_src P_DISP_CC_PLL0_OUT_MAIN */
-    {460000000u, 1u, 6u, 0u, 0u, 255u, 5u}, /* disp_cc_mdss_mdp_clk_src P_DISP_CC_PLL0_OUT_MAIN */
-    {19200000u, 0u, 2u, 0u, 0u, 255u, 0u}, /* disp_cc_mdss_rot_clk_src P_BI_TCXO */
-    {171428571u, 4u, 7u, 0u, 0u, 255u, 6u}, /* disp_cc_mdss_rot_clk_src P_DISP_CC_PLL1_OUT_MAIN */
-    {200000000u, 4u, 6u, 0u, 0u, 255u, 6u}, /* disp_cc_mdss_rot_clk_src P_DISP_CC_PLL1_OUT_MAIN */
-    {300000000u, 4u, 4u, 0u, 0u, 255u, 6u}, /* disp_cc_mdss_rot_clk_src P_DISP_CC_PLL1_OUT_MAIN */
-    {345000000u, 1u, 8u, 0u, 0u, 255u, 5u}, /* disp_cc_mdss_rot_clk_src P_DISP_CC_PLL0_OUT_MAIN */
-    {460000000u, 1u, 6u, 0u, 0u, 255u, 5u}, /* disp_cc_mdss_rot_clk_src P_DISP_CC_PLL0_OUT_MAIN */
 };
-const unsigned int gcc_freq_cnt = 49u;
+const unsigned int gcc_freq_cnt = 31u;
 
 const gcc_domain_t gcc_domains[] = {
     {"gcc_ufs_phy_axi_clk_src", 0x77024u, 8u, 0u, 5u, 0u, 0u},
-    {"gcc_usb30_prim_master_clk_src", 0xF020u, 8u, 5u, 5u, 0u, 0u},
+    {"gcc_usb30_prim_master_clk_src", 0xf020u, 8u, 5u, 5u, 0u, 0u},
     {"gcc_gp1_clk_src", 0x64004u, 8u, 0u, 0u, GCC_DOMAIN_READ_ONLY, 0u},
     {"gcc_gp2_clk_src", 0x65004u, 8u, 0u, 0u, GCC_DOMAIN_READ_ONLY, 0u},
     {"gcc_gp3_clk_src", 0x66004u, 8u, 0u, 0u, GCC_DOMAIN_READ_ONLY, 0u},
-    {"gcc_pcie_0_aux_clk_src", 0x6B038u, 16u, 10u, 2u, 0u, 0u},
+    {"gcc_pcie_0_aux_clk_src", 0x6b038u, 16u, 10u, 2u, 0u, 0u},
     {"gcc_pdm2_clk_src", 0x33010u, 0u, 0u, 0u, GCC_DOMAIN_READ_ONLY, 0u},
     {"gcc_qupv3_wrap1_s0_clk_src", 0x18010u, 16u, 0u, 0u, GCC_DOMAIN_READ_ONLY, 0u},
     {"gcc_qupv3_wrap1_s1_clk_src", 0x18140u, 16u, 0u, 0u, GCC_DOMAIN_READ_ONLY, 0u},
     {"gcc_qupv3_wrap1_s2_clk_src", 0x18270u, 16u, 0u, 0u, GCC_DOMAIN_READ_ONLY, 0u},
-    {"gcc_qupv3_wrap1_s3_clk_src", 0x183A0u, 16u, 0u, 0u, GCC_DOMAIN_READ_ONLY, 0u},
-    {"gcc_qupv3_wrap1_s4_clk_src", 0x184D0u, 16u, 0u, 0u, GCC_DOMAIN_READ_ONLY, 0u},
+    {"gcc_qupv3_wrap1_s3_clk_src", 0x183a0u, 16u, 0u, 0u, GCC_DOMAIN_READ_ONLY, 0u},
+    {"gcc_qupv3_wrap1_s4_clk_src", 0x184d0u, 16u, 0u, 0u, GCC_DOMAIN_READ_ONLY, 0u},
     {"gcc_qupv3_wrap1_s5_clk_src", 0x18600u, 16u, 0u, 0u, GCC_DOMAIN_READ_ONLY, 0u},
-    {"gcc_qupv3_wrap2_s0_clk_src", 0x1E010u, 16u, 0u, 0u, GCC_DOMAIN_READ_ONLY, 0u},
-    {"gcc_qupv3_wrap2_s1_clk_src", 0x1E140u, 16u, 0u, 0u, GCC_DOMAIN_READ_ONLY, 0u},
-    {"gcc_qupv3_wrap2_s2_clk_src", 0x1E270u, 16u, 0u, 0u, GCC_DOMAIN_READ_ONLY, 0u},
-    {"gcc_qupv3_wrap2_s3_clk_src", 0x1E3A0u, 16u, 0u, 0u, GCC_DOMAIN_READ_ONLY, 0u},
-    {"gcc_qupv3_wrap2_s4_clk_src", 0x1E4D0u, 16u, 0u, 0u, GCC_DOMAIN_READ_ONLY, 0u},
-    {"gcc_qupv3_wrap2_s5_clk_src", 0x1E600u, 16u, 0u, 0u, GCC_DOMAIN_READ_ONLY, 0u},
-    {"gcc_sdcc2_apps_clk_src", 0x1400Cu, 8u, 0u, 0u, GCC_DOMAIN_READ_ONLY, 0u},
-    {"gcc_ufs_phy_ice_core_clk_src", 0x7706Cu, 0u, 12u, 4u, 0u, 0u},
-    {"gcc_ufs_phy_phy_aux_clk_src", 0x770A0u, 0u, 16u, 2u, 0u, 0u},
+    {"gcc_qupv3_wrap2_s0_clk_src", 0x1e010u, 16u, 0u, 0u, GCC_DOMAIN_READ_ONLY, 0u},
+    {"gcc_qupv3_wrap2_s1_clk_src", 0x1e140u, 16u, 0u, 0u, GCC_DOMAIN_READ_ONLY, 0u},
+    {"gcc_qupv3_wrap2_s2_clk_src", 0x1e270u, 16u, 0u, 0u, GCC_DOMAIN_READ_ONLY, 0u},
+    {"gcc_qupv3_wrap2_s3_clk_src", 0x1e3a0u, 16u, 0u, 0u, GCC_DOMAIN_READ_ONLY, 0u},
+    {"gcc_qupv3_wrap2_s4_clk_src", 0x1e4d0u, 16u, 0u, 0u, GCC_DOMAIN_READ_ONLY, 0u},
+    {"gcc_qupv3_wrap2_s5_clk_src", 0x1e600u, 16u, 0u, 0u, GCC_DOMAIN_READ_ONLY, 0u},
+    {"gcc_sdcc2_apps_clk_src", 0x1400cu, 8u, 0u, 0u, GCC_DOMAIN_READ_ONLY, 0u},
+    {"gcc_ufs_phy_ice_core_clk_src", 0x7706cu, 0u, 12u, 4u, 0u, 0u},
+    {"gcc_ufs_phy_phy_aux_clk_src", 0x770a0u, 0u, 16u, 2u, 0u, 0u},
     {"gcc_ufs_phy_unipro_core_clk_src", 0x77084u, 0u, 18u, 4u, 0u, 0u},
-    {"gcc_usb3_prim_phy_aux_clk_src", 0xF064u, 0u, 22u, 1u, 0u, 0u},
+    {"gcc_usb3_prim_phy_aux_clk_src", 0xf064u, 0u, 22u, 1u, 0u, 0u},
     {"gcc_usb30_sec_master_clk_src", 0x10020u, 8u, 23u, 5u, 0u, 0u},
-    {"gcc_pcie_phy_refgen_clk_src", 0x6F014u, 0u, 0u, 0u, GCC_DOMAIN_READ_ONLY, 0u},
-    {"gcc_pcie_1_aux_clk_src", 0x8D038u, 16u, 28u, 2u, 0u, 0u},
-    {"gcc_qupv3_wrap0_s3_clk_src", 0x173A0u, 16u, 0u, 0u, GCC_DOMAIN_READ_ONLY, 0u},
-    {"gcc_qupv3_wrap0_s4_clk_src", 0x174D0u, 16u, 0u, 0u, GCC_DOMAIN_READ_ONLY, 0u},
+    {"gcc_pcie_phy_refgen_clk_src", 0x6f014u, 0u, 0u, 0u, GCC_DOMAIN_READ_ONLY, 0u},
+    {"gcc_pcie_1_aux_clk_src", 0x8d038u, 16u, 28u, 2u, 0u, 0u},
+    {"gcc_qupv3_wrap0_s3_clk_src", 0x173a0u, 16u, 0u, 0u, GCC_DOMAIN_READ_ONLY, 0u},
+    {"gcc_qupv3_wrap0_s4_clk_src", 0x174d0u, 16u, 0u, 0u, GCC_DOMAIN_READ_ONLY, 0u},
     {"gcc_qupv3_wrap0_s7_clk_src", 0x17860u, 16u, 0u, 0u, GCC_DOMAIN_READ_ONLY, 0u},
     {"gcc_usb3_sec_phy_aux_clk_src", 0x10064u, 0u, 30u, 1u, 0u, 0u},
     {"gcc_qupv3_wrap0_s0_clk_src", 0x17010u, 16u, 0u, 0u, GCC_DOMAIN_READ_ONLY, 0u},
@@ -92,28 +74,8 @@ const gcc_domain_t gcc_domains[] = {
     {"gcc_qupv3_wrap0_s2_clk_src", 0x17270u, 16u, 0u, 0u, GCC_DOMAIN_READ_ONLY, 0u},
     {"gcc_qupv3_wrap0_s5_clk_src", 0x17600u, 16u, 0u, 0u, GCC_DOMAIN_READ_ONLY, 0u},
     {"gcc_qupv3_wrap0_s6_clk_src", 0x17730u, 16u, 0u, 0u, GCC_DOMAIN_READ_ONLY, 0u},
-    {"gpu_cc_gmu_clk_src", 0x1120u, 0u, 31u, 3u, 0u, 0u},
-    {"disp_cc_mdss_mdp_clk_src", 0x20C8u, 0u, 34u, 9u, 0u, 0u},
-    {"disp_cc_mdss_rot_clk_src", 0x20E0u, 0u, 43u, 6u, 0u, 0u},
-    {"disp_cc_mdss_ahb_clk_src", 0x22BCu, 0u, 0u, 0u, GCC_DOMAIN_READ_ONLY, 0u},
-    {"disp_cc_mdss_vsync_clk_src", 0x20F8u, 0u, 0u, 0u, GCC_DOMAIN_READ_ONLY, 0u},
-    {"disp_cc_mdss_pclk0_clk_src", 0x2098u, 8u, 0u, 0u, GCC_DOMAIN_READ_ONLY, 0u},
-    {"disp_cc_mdss_pclk1_clk_src", 0x20B0u, 8u, 0u, 0u, GCC_DOMAIN_READ_ONLY, 0u},
-    {"disp_cc_mdss_byte0_clk_src", 0x2110u, 0u, 0u, 0u, GCC_DOMAIN_READ_ONLY, 0u},
-    {"disp_cc_mdss_byte1_clk_src", 0x212Cu, 0u, 0u, 0u, GCC_DOMAIN_READ_ONLY, 0u},
-    {"disp_cc_mdss_esc0_clk_src", 0x2148u, 0u, 0u, 0u, GCC_DOMAIN_READ_ONLY, 0u},
-    {"disp_cc_mdss_esc1_clk_src", 0x2160u, 0u, 0u, 0u, GCC_DOMAIN_READ_ONLY, 0u},
-    {"disp_cc_mdss_dp_link_clk_src", 0x2178u, 0u, 0u, 0u, GCC_DOMAIN_READ_ONLY, 0u},
-    {"disp_cc_mdss_dp_link1_clk_src", 0x220Cu, 0u, 0u, 0u, GCC_DOMAIN_READ_ONLY, 0u},
-    {"disp_cc_mdss_dp_pixel_clk_src", 0x21ACu, 16u, 0u, 0u, GCC_DOMAIN_READ_ONLY, 0u},
-    {"disp_cc_mdss_dp_pixel1_clk_src", 0x21C4u, 16u, 0u, 0u, GCC_DOMAIN_READ_ONLY, 0u},
-    {"disp_cc_mdss_dp_pixel2_clk_src", 0x21F4u, 16u, 0u, 0u, GCC_DOMAIN_READ_ONLY, 0u},
-    {"disp_cc_mdss_dp_aux_clk_src", 0x21DCu, 0u, 0u, 0u, GCC_DOMAIN_READ_ONLY, 0u},
-    {"disp_cc_mdss_dp_aux1_clk_src", 0x2240u, 0u, 0u, 0u, GCC_DOMAIN_READ_ONLY, 0u},
-    {"video_cc_mvs0_clk_src", 0xB94u, 0u, 0u, 0u, GCC_DOMAIN_READ_ONLY, 0u},
-    {"video_cc_mvs1_clk_src", 0xBB4u, 0u, 0u, 0u, GCC_DOMAIN_READ_ONLY, 0u},
 };
-const unsigned int gcc_domain_cnt = 56u;
+const unsigned int gcc_domain_cnt = 36u;
 
 const gcc_clock_t gcc_clocks[] = {
     {"gcc_aggre_ufs_phy_axi_clk", GCC_KIND_BRANCH, 0x770CCu, 0x0u, 0x0u, 0, 0x0u, 0x0u, CLOCK_CTL_GCC},
@@ -217,86 +179,6 @@ const gcc_clock_t gcc_clocks[] = {
     {"gcc_qupv3_wrap0_s2_clk", GCC_KIND_VOTE, 0x1726Cu, 0x52008u, 0x1000u, 33, 0x0u, 0x0u, CLOCK_CTL_GCC},
     {"gcc_qupv3_wrap0_s5_clk", GCC_KIND_VOTE, 0x175FCu, 0x52008u, 0x8000u, 34, 0x0u, 0x0u, CLOCK_CTL_GCC},
     {"gcc_qupv3_wrap0_s6_clk", GCC_KIND_VOTE, 0x1772Cu, 0x52008u, 0x10000u, 35, 0x0u, 0x0u, CLOCK_CTL_GCC},
-    {"gcc_video_axic_clk", GCC_KIND_VIRTUAL, 0xB024u, 0x0u, 0x0u, -1, 0x0u, 0x0u, CLOCK_CTL_GCC},
-    {"gcc_usb3_prim_clkref_en", GCC_KIND_VIRTUAL, 0xF058u, 0x0u, 0x0u, -1, 0x0u, 0x0u, CLOCK_CTL_GCC},
-    {"gcc_usb_phy_cfg_ahb2phy_clk", GCC_KIND_VIRTUAL, 0xF058u, 0x0u, 0x0u, -1, 0x0u, 0x0u, CLOCK_CTL_GCC},
-    {"gpu_cc_ahb_clk", GCC_KIND_REQ, 0x1078u, 0x0u, 0x0u, -1, 0x0u, 0x0u, CLOCK_CTL_GPUCC},
-    {"gpu_cc_crc_ahb_clk", GCC_KIND_BRANCH, 0x107Cu, 0x0u, 0x0u, -1, 0x0u, 0x0u, CLOCK_CTL_GPUCC},
-    {"gpu_cc_cx_apb_clk", GCC_KIND_BRANCH, 0x1088u, 0x0u, 0x0u, -1, 0x0u, 0x0u, CLOCK_CTL_GPUCC},
-    {"gpu_cc_cx_gmu_clk", GCC_KIND_BRANCH, 0x1098u, 0x0u, 0x0u, 36, 0x0u, 0x0u, CLOCK_CTL_GPUCC},
-    {"gpu_cc_cx_snoc_dvm_clk", GCC_KIND_BRANCH, 0x108Cu, 0x0u, 0x0u, -1, 0x0u, 0x0u, CLOCK_CTL_GPUCC},
-    {"gpu_cc_cxo_aon_clk", GCC_KIND_BRANCH, 0x1004u, 0x0u, 0x0u, -1, 0x0u, 0x0u, CLOCK_CTL_GPUCC},
-    {"gpu_cc_cxo_clk", GCC_KIND_BRANCH, 0x109Cu, 0x0u, 0x0u, -1, 0x0u, 0x0u, CLOCK_CTL_GPUCC},
-    {"gpu_cc_gx_gmu_clk", GCC_KIND_REQ, 0x1064u, 0x0u, 0x0u, 36, 0x0u, 0x0u, CLOCK_CTL_GPUCC},
-    {"gpu_cc_hlos1_vote_gpu_smmu_clk", GCC_KIND_REQ, 0x5000u, 0x0u, 0x0u, -1, 0x0u, 0x0u, CLOCK_CTL_GPUCC},
-    {"cx_gdsc", GCC_KIND_GDSC, 0x0u, 0x0u, 0x0u, -1, 0x106Cu, 0x0u, CLOCK_CTL_GPUCC},
-    {"disp_cc_xo_clk", GCC_KIND_BRANCH, 0x605Cu, 0x0u, 0x0u, -1, 0x0u, 0x0u, CLOCK_CTL_DISPCC},
-    {"disp_cc_mdss_ahb_clk", GCC_KIND_BRANCH, 0x2080u, 0x0u, 0x0u, 39, 0x0u, 0x0u, CLOCK_CTL_DISPCC},
-    {"disp_cc_mdss_non_gdsc_ahb_clk", GCC_KIND_REQ, 0x4004u, 0x0u, 0x0u, 39, 0x0u, 0x0u, CLOCK_CTL_DISPCC},
-    {"disp_cc_mdss_mdp_clk", GCC_KIND_BRANCH, 0x200Cu, 0x0u, 0x0u, 37, 0x0u, 0x0u, CLOCK_CTL_DISPCC},
-    {"disp_cc_mdss_mdp_lut_clk", GCC_KIND_REQ, 0x201Cu, 0x0u, 0x0u, 37, 0x0u, 0x0u, CLOCK_CTL_DISPCC},
-    {"disp_cc_mdss_rot_clk", GCC_KIND_BRANCH, 0x2014u, 0x0u, 0x0u, 38, 0x0u, 0x0u, CLOCK_CTL_DISPCC},
-    {"disp_cc_mdss_vsync_clk", GCC_KIND_BRANCH, 0x2024u, 0x0u, 0x0u, 40, 0x0u, 0x0u, CLOCK_CTL_DISPCC},
-    {"disp_cc_mdss_rscc_ahb_clk", GCC_KIND_BRANCH, 0x400Cu, 0x0u, 0x0u, 39, 0x0u, 0x0u, CLOCK_CTL_DISPCC},
-    {"disp_cc_mdss_rscc_vsync_clk", GCC_KIND_BRANCH, 0x4008u, 0x0u, 0x0u, 40, 0x0u, 0x0u, CLOCK_CTL_DISPCC},
-    {"disp_cc_mdss_pclk0_clk", GCC_KIND_REQ, 0x2004u, 0x0u, 0x0u, 41, 0x0u, 0x0u, CLOCK_CTL_DISPCC},
-    {"disp_cc_mdss_pclk1_clk", GCC_KIND_REQ, 0x2008u, 0x0u, 0x0u, 42, 0x0u, 0x0u, CLOCK_CTL_DISPCC},
-    {"disp_cc_mdss_byte0_clk", GCC_KIND_REQ, 0x2028u, 0x0u, 0x0u, 43, 0x0u, 0x0u, CLOCK_CTL_DISPCC},
-    {"disp_cc_mdss_byte0_intf_clk", GCC_KIND_REQ, 0x202Cu, 0x0u, 0x0u, 43, 0x0u, 0x0u, CLOCK_CTL_DISPCC},
-    {"disp_cc_mdss_byte1_clk", GCC_KIND_REQ, 0x2030u, 0x0u, 0x0u, 44, 0x0u, 0x0u, CLOCK_CTL_DISPCC},
-    {"disp_cc_mdss_byte1_intf_clk", GCC_KIND_REQ, 0x2034u, 0x0u, 0x0u, 44, 0x0u, 0x0u, CLOCK_CTL_DISPCC},
-    {"disp_cc_mdss_esc0_clk", GCC_KIND_REQ, 0x2038u, 0x0u, 0x0u, 45, 0x0u, 0x0u, CLOCK_CTL_DISPCC},
-    {"disp_cc_mdss_esc1_clk", GCC_KIND_REQ, 0x203Cu, 0x0u, 0x0u, 46, 0x0u, 0x0u, CLOCK_CTL_DISPCC},
-    {"disp_cc_mdss_dp_link_clk", GCC_KIND_REQ, 0x2040u, 0x0u, 0x0u, 47, 0x0u, 0x0u, CLOCK_CTL_DISPCC},
-    {"disp_cc_mdss_dp_link_intf_clk", GCC_KIND_REQ, 0x2044u, 0x0u, 0x0u, 47, 0x0u, 0x0u, CLOCK_CTL_DISPCC},
-    {"disp_cc_mdss_dp_pixel_clk", GCC_KIND_REQ, 0x204Cu, 0x0u, 0x0u, 49, 0x0u, 0x0u, CLOCK_CTL_DISPCC},
-    {"disp_cc_mdss_dp_pixel1_clk", GCC_KIND_REQ, 0x2050u, 0x0u, 0x0u, 50, 0x0u, 0x0u, CLOCK_CTL_DISPCC},
-    {"disp_cc_mdss_dp_aux_clk", GCC_KIND_REQ, 0x2054u, 0x0u, 0x0u, 52, 0x0u, 0x0u, CLOCK_CTL_DISPCC},
-    {"disp_cc_mdss_dp_pixel2_clk", GCC_KIND_REQ, 0x2058u, 0x0u, 0x0u, 51, 0x0u, 0x0u, CLOCK_CTL_DISPCC},
-    {"disp_cc_mdss_dp_link1_clk", GCC_KIND_REQ, 0x205Cu, 0x0u, 0x0u, 48, 0x0u, 0x0u, CLOCK_CTL_DISPCC},
-    {"disp_cc_mdss_dp_link1_intf_clk", GCC_KIND_REQ, 0x2060u, 0x0u, 0x0u, 48, 0x0u, 0x0u, CLOCK_CTL_DISPCC},
-    {"disp_cc_mdss_dp_aux1_clk", GCC_KIND_REQ, 0x2068u, 0x0u, 0x0u, 53, 0x0u, 0x0u, CLOCK_CTL_DISPCC},
-    {"disp_cc_mdss_dp_crypto_clk", GCC_KIND_REQ, 0x2048u, 0x0u, 0x0u, -1, 0x0u, 0x0u, CLOCK_CTL_DISPCC},
-    {"disp_cc_mdss_dp_crypto1_clk", GCC_KIND_REQ, 0x2064u, 0x0u, 0x0u, -1, 0x0u, 0x0u, CLOCK_CTL_DISPCC},
-    {"mdss_core_gdsc", GCC_KIND_GDSC, 0x0u, 0x0u, 0x0u, -1, 0x3000u, 0x0u, CLOCK_CTL_DISPCC},
-    {"video_cc_xo_clk", GCC_KIND_REQ, 0xEECu, 0x0u, 0x0u, -1, 0x0u, 0x0u, CLOCK_CTL_VIDEOCC},
-    {"video_cc_iris_ahb_clk", GCC_KIND_REQ, 0xE58u, 0x0u, 0x0u, -1, 0x0u, 0xE54u, CLOCK_CTL_VIDEOCC},
-    {"video_cc_mvsc_core_clk", GCC_KIND_REQ, 0xC34u, 0x0u, 0x0u, 54, 0x0u, 0xBF4u, CLOCK_CTL_VIDEOCC},
-    {"video_cc_mvs1c_clk", GCC_KIND_REQ, 0xCD4u, 0x0u, 0x0u, 55, 0x0u, 0xC94u, CLOCK_CTL_VIDEOCC},
-    {"video_cc_mvs0_core_clk", GCC_KIND_REQ, 0xD34u, 0x0u, 0x0u, 54, 0x0u, 0xD14u, CLOCK_CTL_VIDEOCC},
-    {"video_cc_mvs1_core_clk", GCC_KIND_REQ, 0xDF4u, 0x0u, 0x0u, 55, 0x0u, 0xD94u, CLOCK_CTL_VIDEOCC},
-    {"mvsc_gdsc", GCC_KIND_GDSC, 0x0u, 0x0u, 0x0u, -1, 0xBF8u, 0x0u, CLOCK_CTL_VIDEOCC},
-    {"mvs1c_gdsc", GCC_KIND_GDSC, 0x0u, 0x0u, 0x0u, -1, 0xC98u, 0x0u, CLOCK_CTL_VIDEOCC},
-    {"mvs0_gdsc", GCC_KIND_GDSC, 0x0u, 0x0u, 0x0u, -1, 0xD18u, 0x0u, CLOCK_CTL_VIDEOCC},
-    {"mvs1_gdsc", GCC_KIND_GDSC, 0x0u, 0x0u, 0x0u, -1, 0xD98u, 0x0u, CLOCK_CTL_VIDEOCC},
-    {"gcc_npu_cfg_ahb_clk", GCC_KIND_BRANCH, 0x4D004u, 0x0u, 0x0u, -1, 0x0u, 0x0u, CLOCK_CTL_GCC},
-    {"gcc_npu_axi_clk", GCC_KIND_BRANCH, 0x4D008u, 0x0u, 0x0u, -1, 0x0u, 0x0u, CLOCK_CTL_GCC},
-    {"gcc_npu_dma_clk", GCC_KIND_BRANCH, 0x4D00Cu, 0x0u, 0x0u, -1, 0x0u, 0x0u, CLOCK_CTL_GCC},
-    /* SM8250 Camera GCC & CAMCC (0x0AD00000) catalog for future ov13b10 bring-up. */
-    {"gcc_camera_hf_axi_clk", GCC_KIND_BRANCH, 0xB02Cu, 0x0u, 0x0u, -1, 0x0u, 0x0u, CLOCK_CTL_GCC},
-    {"gcc_camera_xo_clk", GCC_KIND_BRANCH, 0xB040u, 0x0u, 0x0u, -1, 0x0u, 0x0u, CLOCK_CTL_GCC},
-    {"cam_cc_mclk0_clk", GCC_KIND_REQ, 0x401Cu, 0x0u, 0x0u, -1, 0x0u, 0x0u, CLOCK_CTL_CAMCC},
-    {"cam_cc_mclk1_clk", GCC_KIND_REQ, 0x4038u, 0x0u, 0x0u, -1, 0x0u, 0x0u, CLOCK_CTL_CAMCC},
-    {"cam_cc_mclk2_clk", GCC_KIND_REQ, 0x4054u, 0x0u, 0x0u, -1, 0x0u, 0x0u, CLOCK_CTL_CAMCC},
-    {"cam_cc_mclk3_clk", GCC_KIND_REQ, 0x4070u, 0x0u, 0x0u, -1, 0x0u, 0x0u, CLOCK_CTL_CAMCC},
-    {"cam_cc_csi0phytimer_clk", GCC_KIND_REQ, 0x501Cu, 0x0u, 0x0u, -1, 0x0u, 0x0u, CLOCK_CTL_CAMCC},
-    {"cam_cc_csiphy0_clk", GCC_KIND_REQ, 0x5020u, 0x0u, 0x0u, -1, 0x0u, 0x0u, CLOCK_CTL_CAMCC},
-    {"cam_cc_csi1phytimer_clk", GCC_KIND_REQ, 0x5040u, 0x0u, 0x0u, -1, 0x0u, 0x0u, CLOCK_CTL_CAMCC},
-    {"cam_cc_csiphy1_clk", GCC_KIND_REQ, 0x5044u, 0x0u, 0x0u, -1, 0x0u, 0x0u, CLOCK_CTL_CAMCC},
-    {"cam_cc_bps_clk", GCC_KIND_REQ, 0x6028u, 0x0u, 0x0u, -1, 0x0u, 0x0u, CLOCK_CTL_CAMCC},
-    {"cam_cc_bps_axi_clk", GCC_KIND_REQ, 0x6038u, 0x0u, 0x0u, -1, 0x0u, 0x0u, CLOCK_CTL_CAMCC},
-    {"cam_cc_bps_ahb_clk", GCC_KIND_REQ, 0x6070u, 0x0u, 0x0u, -1, 0x0u, 0x0u, CLOCK_CTL_CAMCC},
-    {"cam_cc_ife_0_clk", GCC_KIND_REQ, 0x9028u, 0x0u, 0x0u, -1, 0x0u, 0x0u, CLOCK_CTL_CAMCC},
-    {"cam_cc_ife_0_axi_clk", GCC_KIND_REQ, 0x9080u, 0x0u, 0x0u, -1, 0x0u, 0x0u, CLOCK_CTL_CAMCC},
-    {"cam_cc_ife_1_clk", GCC_KIND_REQ, 0xA028u, 0x0u, 0x0u, -1, 0x0u, 0x0u, CLOCK_CTL_CAMCC},
-    {"cam_cc_cpas_ahb_clk", GCC_KIND_REQ, 0xB114u, 0x0u, 0x0u, -1, 0x0u, 0x0u, CLOCK_CTL_CAMCC},
-    {"cam_cc_camnoc_axi_clk", GCC_KIND_REQ, 0xB124u, 0x0u, 0x0u, -1, 0x0u, 0x0u, CLOCK_CTL_CAMCC},
-    {"cam_cc_core_ahb_clk", GCC_KIND_REQ, 0xB144u, 0x0u, 0x0u, -1, 0x0u, 0x0u, CLOCK_CTL_CAMCC},
-    {"bps_gdsc", GCC_KIND_GDSC, 0x0u, 0x0u, 0x0u, -1, 0x6004u, 0x0u, CLOCK_CTL_CAMCC},
-    {"ipe_0_gdsc", GCC_KIND_GDSC, 0x0u, 0x0u, 0x0u, -1, 0x7004u, 0x0u, CLOCK_CTL_CAMCC},
-    {"ife_0_gdsc", GCC_KIND_GDSC, 0x0u, 0x0u, 0x0u, -1, 0x9004u, 0x0u, CLOCK_CTL_CAMCC},
-    {"ife_1_gdsc", GCC_KIND_GDSC, 0x0u, 0x0u, 0x0u, -1, 0xA004u, 0x0u, CLOCK_CTL_CAMCC},
-    {"titan_top_gdsc", GCC_KIND_GDSC, 0x0u, 0x0u, 0x0u, -1, 0xB134u, 0x0u, CLOCK_CTL_CAMCC},
 };
 const unsigned int gcc_clock_cnt = sizeof(gcc_clocks) / sizeof(gcc_clocks[0]);
 
@@ -304,3 +186,5 @@ const unsigned int gcc_clock_cnt = sizeof(gcc_clocks) / sizeof(gcc_clocks[0]);
 const unsigned int gcc_gpll0_mode_offset = 0x0u;
 const unsigned int gcc_gpll4_mode_offset = 0x76000u;
 const unsigned int gcc_apcs_pll_vote_offset = 0x52018u;
+
+/* dropped (no SM8250 GCC equivalent or non-GCC controller): gcc_aggre_noc_pcie_axi_clk, gcc_cam_bist_mclk_ahb_clk, gcc_camera_ahb_clk, gcc_camera_hf_axi_cloned_clk, gcc_cfg_noc_pcie_anoc_ahb_clk, gcc_cnoc_pcie_sf_axi_clk, gcc_ddrss_pcie_sf_qtb_clk, gcc_disp_ahb_clk, gcc_eva_ahb_clk, gcc_eva_axi0_clk, gcc_eva_axi0c_clk, gcc_eva_xo_clk, gcc_gpll0_ufs_phy_rx_symbol_0_clk, gcc_gpll0_ufs_phy_rx_symbol_1_clk, gcc_gpll0_ufs_phy_tx_symbol_0_clk, gcc_gpu_cfg_ahb_clk, gcc_gpu_gemnoc_clk_en, gcc_gpu_gemnoc_gfx_clk, gcc_gpu_smmu_vote_clk, gcc_gpu_smmu_vote_gds, gcc_hlos1_vote_aggre_noc_mmu_pcie_qtb_clk, gcc_hlos1_vote_aggre_noc_mmu_pcie_qtb_gds, gcc_hlos1_vote_aggre_noc_mmu_qtb1_clk, gcc_hlos1_vote_aggre_noc_mmu_qtb1_gds, gcc_hlos1_vote_aggre_noc_mmu_qtb2_clk, gcc_hlos1_vote_aggre_noc_mmu_qtb2_gds, gcc_hlos1_vote_all_smmu_mmu_clk, gcc_hlos1_vote_all_smmu_mmu_gds, gcc_hlos1_vote_gpu_smmu_clk, gcc_hlos1_vote_gpu_smmu_gds, gcc_hlos1_vote_lpass_qtb_clk, gcc_hlos1_vote_lpass_qtb_gds, gcc_hlos1_vote_mmnoc_mmu_qtb_hf01_clk, gcc_hlos1_vote_mmnoc_mmu_qtb_hf01_gds, gcc_hlos1_vote_mmnoc_mmu_qtb_hf23_clk, gcc_hlos1_vote_mmnoc_mmu_qtb_hf23_gds, gcc_hlos1_vote_mmnoc_mmu_qtb_sf_clk, gcc_hlos1_vote_mmnoc_mmu_qtb_sf_gds, gcc_hlos1_vote_mmu_tcu_clk, gcc_hlos1_vote_mmu_tcu_gds, gcc_hlos1_vote_turing_mmu_qtb0_clk, gcc_hlos1_vote_turing_mmu_qtb0_gds, gcc_mmu_tcu_vote_clk, gcc_mmu_tcu_vote_gds, gcc_pcie_0_phy_aux_clk, gcc_pcie_0_phy_gdsc, gcc_pcie_0_phy_rchng_clk, gcc_pcie_0_pipe_div2_clk, gcc_pcie_rscc_ahb_clk, gcc_pcie_rscc_xo_clk, gcc_qmip_camera_cmd_ahb_clk, gcc_qmip_disp_dcp_sf_ahb_clk, gcc_qmip_gpu_ahb_clk, gcc_qmip_pcie_ahb_clk, gcc_qmip_video_cv_cpu_ahb_clk, gcc_qmip_video_v_cpu_ahb_clk, gcc_qupv3_i2c_core_clk, gcc_qupv3_i2c_s0_clk, gcc_qupv3_i2c_s1_clk, gcc_qupv3_i2c_s2_clk, gcc_qupv3_i2c_s3_clk, gcc_qupv3_i2c_s4_clk, gcc_qupv3_i2c_s_ahb_clk, gcc_qupv3_wrap1_qspi_ref_clk, gcc_qupv3_wrap1_s6_clk, gcc_qupv3_wrap1_s7_clk, gcc_qupv3_wrap2_s6_clk, gcc_qupv3_wrap2_s7_clk, gcc_qupv3_wrap3_core_2x_clk, gcc_qupv3_wrap3_core_clk, gcc_qupv3_wrap3_ibi_ctrl_1_clk, gcc_qupv3_wrap3_ibi_ctrl_2_clk, gcc_qupv3_wrap3_s0_clk, gcc_qupv3_wrap3_s1_clk, gcc_qupv3_wrap3_s2_clk, gcc_qupv3_wrap3_s3_clk, gcc_qupv3_wrap3_s4_clk, gcc_qupv3_wrap3_s5_clk, gcc_qupv3_wrap_1_m_axi_clk, gcc_qupv3_wrap_3_ibi_1_ahb_clk, gcc_qupv3_wrap_3_ibi_2_ahb_clk, gcc_qupv3_wrap_3_m_ahb_clk, gcc_qupv3_wrap_3_s_ahb_clk, gcc_sdcc2_at_clk, gcc_ufs_mem_phy_gdsc, gcc_usb3_phy_gdsc, gcc_video_ahb_clk, gpu_cc_gpu_smmu_vote_clk, gpu_cc_hlos1_vote_gpu_smmu_clk, disp_cc_debug_clk, disp_cc_mdss_spdm_debug_clk, disp_cc_sleep_clk, disp_cc_esync0_clk, disp_cc_esync1_clk, disp_cc_mdss_ahb1_clk, disp_cc_mdss_ahb_clk, disp_cc_mdss_ahb_swi_clk, disp_cc_mdss_rscc_ahb_clk, disp_cc_mdss_byte0_clk, disp_cc_mdss_byte0_intf_clk, disp_cc_mdss_byte1_clk, disp_cc_mdss_byte1_intf_clk, disp_cc_mdss_dptx0_aux_clk, disp_cc_mdss_dptx0_link_clk, disp_cc_mdss_dptx1_aux_clk, disp_cc_mdss_dptx1_link_clk, disp_cc_mdss_dptx2_aux_clk, disp_cc_mdss_dptx2_link_clk, disp_cc_mdss_dptx3_aux_clk, disp_cc_mdss_dptx3_link_clk, disp_cc_mdss_esc0_clk, disp_cc_mdss_esc1_clk, disp_cc_mdss_mdp1_clk, disp_cc_mdss_mdp_clk, disp_cc_mdss_mdp_lut1_clk, disp_cc_mdss_mdp_lut_clk, disp_cc_mdss_mdp_ss_ip_clk, disp_cc_mdss_spdm_mdp_clk, disp_cc_mdss_pclk0_clk, disp_cc_mdss_spdm_pclk0_clk, disp_cc_mdss_pclk1_clk, disp_cc_mdss_spdm_pclk1_clk, disp_cc_mdss_pclk2_clk, disp_cc_mdss_spdm_pclk2_clk, disp_cc_mdss_rscc_vsync_clk, disp_cc_mdss_vsync1_clk, disp_cc_mdss_vsync_clk, disp_cc_osc_clk, disp_cc_pll_test_clk, disp_cc_mdss_accu_shift_clk, disp_cc_xo_clk, tcsr_pcie_0_clkref_en, gcc_rx2_qlink_clkref_en, gcc_ufs_card_clkref_en, gcc_ufs_mem_clkref_en, gcc_usb3_prim_clkref_en, gcc_video_axic_clk */

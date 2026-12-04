@@ -58,14 +58,8 @@ static int next_string(const uint8_t* b, uint32_t len, uint32_t* pos, char* name
 
 typedef struct sequence_builder {
     power_sequence_t* sequence;
-    const void* buf;
-    size_t length;
-    const char* path;
-    uint32_t comp;
-    uint32_t top_visits;
     int overflow;
     int comp_p_state;
-    int pstate_depth;
 } sequence_builder_t;
 
 static int compile_action(const aeob_action_t* a, void* ctx)
@@ -74,27 +68,6 @@ static int compile_action(const aeob_action_t* a, void* ctx)
     power_action_t* out;
     uint64_t n;
     uint32_t pos = 0, i, want;
-    if (build->comp_p_state && build->buf && strcmp(a->kind, "PSTATE_ADJUST") == 0) {
-        uint64_t adj_set = 0u, adj_state = 0u;
-        uint32_t sub_visits = 0u;
-        aeob_status_t st;
-        if (build->pstate_depth != 0)
-            return 0;
-        if (!next_number(a->arguments, a->argument_bytes, &pos, &adj_set) || adj_set >= 32u ||
-            !next_number(a->arguments, a->argument_bytes, &pos, &adj_state) || adj_state >= 128u ||
-            pos != a->argument_bytes)
-            return 0;
-        if (!build->pstate_depth)
-            ++build->top_visits;
-        build->pstate_depth = 1;
-        st = aeo_b_visit_comp_p_state(build->buf, build->length, build->path, build->comp,
-                                      (uint32_t)adj_set, (uint32_t)adj_state, compile_action, build,
-                                      &sub_visits);
-        build->pstate_depth = 0;
-        if (st != AEO_B_OK)
-            return 0;
-        return 1;
-    }
     if (build->sequence->action_cnt >= POWER_MAX_ACTIONS) {
         build->overflow = 1;
         return 0;
@@ -133,20 +106,10 @@ static int compile_action(const aeob_action_t* a, void* ctx)
          * execution. */
 
         if (!(out->u.clock.extra_cnt == 0u &&
-              (out->u.clock.vote == 1u || out->u.clock.vote == 2u
-#if defined(PEP_TARGET_8250)
-               || out->u.clock.vote == 14u || out->u.clock.vote == 15u
-#endif
-               )) &&
+              (out->u.clock.vote == 1u || out->u.clock.vote == 2u)) &&
             !(out->u.clock.extra_cnt == 2u && out->u.clock.vote == 8u) &&
-#if defined(PEP_TARGET_8250)
-            !(out->u.clock.extra_cnt == 2u && out->u.clock.vote == 3u) &&
-            !(out->u.clock.extra_cnt == 1u && out->u.clock.vote == 9u)
-#else
             !(build->comp_p_state && out->u.clock.extra_cnt == 2u && out->u.clock.vote == 3u) &&
-            !(build->comp_p_state && out->u.clock.extra_cnt == 1u && out->u.clock.vote == 9u)
-#endif
-        )
+            !(build->comp_p_state && out->u.clock.extra_cnt == 1u && out->u.clock.vote == 9u))
             return 0;
     } else if (strcmp(a->kind, "BUSARB") == 0) {
         out->kind = POWER_ICB;
@@ -271,33 +234,9 @@ static int compile_action(const aeob_action_t* a, void* ctx)
             pos != a->argument_bytes)
             return 0;
         out->u.delay.ms = (uint32_t)n;
-#if defined(PEP_TARGET_8250)
-    } else if (strcmp(a->kind, "PMICWLED") == 0) {
-        out->kind = POWER_PMIC_WLED;
-        if (!next_string(a->arguments, a->argument_bytes, &pos, out->u.pmic_wled.ioctl,
-                         sizeof(out->u.pmic_wled.ioctl)) ||
-            strcmp(out->u.pmic_wled.ioctl, "IOCTL_PM_WLED_MODULE_ENABLE") != 0 ||
-            !next_number(a->arguments, a->argument_bytes, &pos, &n) || n > UINT32_MAX)
-            return 0;
-        out->u.pmic_wled.fields[0] = (uint32_t)n;
-        if (!next_number(a->arguments, a->argument_bytes, &pos, &n) || n > 1u ||
-            pos != a->argument_bytes)
-            return 0;
-        out->u.pmic_wled.fields[1] = (uint32_t)n;
-#endif
-    } else if (strcmp(a->kind, "PSTATE_SAVE") == 0) {
-        if (a->argument_bytes != 0u)
-            return 0;
-        out->kind = POWER_PSTATE_SAVE;
-    } else if (strcmp(a->kind, "PSTATE_RESTORE") == 0) {
-        if (a->argument_bytes != 0u)
-            return 0;
-        out->kind = POWER_PSTATE_RESTORE;
     } else
         return 0;
     build->sequence->action_cnt++;
-    if (!build->pstate_depth)
-        ++build->top_visits;
     return 1;
 }
 
@@ -306,8 +245,8 @@ int power_append_action(power_sequence_t* sequence, const aeob_action_t* action,
     sequence_builder_t builder;
     if (!sequence || !action || sequence->action_cnt >= POWER_MAX_ACTIONS)
         return 0;
-    memset(&builder, 0, sizeof(builder));
     builder.sequence = sequence;
+    builder.overflow = 0;
     builder.comp_p_state = performance;
     return compile_action(action, &builder);
 }
@@ -332,8 +271,9 @@ power_result_t power_compile_aeo_b(const void* buf, size_t length, const char* p
         return POWER_INVALID_PROGRAM;
     memcpy(sequence->dev_path, path, path_len + 1u);
     sequence->target_d_state = state;
-    memset(&builder, 0, sizeof(builder));
     builder.sequence = sequence;
+    builder.overflow = 0;
+    builder.comp_p_state = 0;
     status = aeo_b_visit_dev_d_state(buf, length, path, state, compile_action, &builder, &visits);
     if (status != AEO_B_OK || visits != sequence->action_cnt) {
         /* a failed compile must not expose a partial sequence. */
@@ -357,9 +297,9 @@ power_result_t power_compile_aeo_b(const void* buf, size_t length, const char* p
     return POWER_OK;
 }
 
-power_result_t power_compile_aeo_bf_state_phase(const void* buf, size_t length, const char* path,
-                                                uint32_t comp, uint32_t fstate, int exit_phase,
-                                                power_sequence_t* sequence)
+power_result_t power_compile_aeo_bf_state(const void* buf, size_t length, const char* path,
+                                          uint32_t comp, uint32_t fstate,
+                                          power_sequence_t* sequence)
 {
     aeob_validation_t validation;
     aeob_status_t status;
@@ -379,11 +319,12 @@ power_result_t power_compile_aeo_bf_state_phase(const void* buf, size_t length, 
     if (status != AEO_B_OK || validation.failure != AEO_B_RES_NONE)
         return POWER_INVALID_PROGRAM;
     memcpy(sequence->dev_path, path, path_len + 1u);
-    sequence->target_d_state = exit_phase ? 0u : fstate; /* f-state selector, never Dx execution. */
-    memset(&builder, 0, sizeof(builder));
+    sequence->target_d_state = fstate; /* f-state selector, never Dx execution. */
     builder.sequence = sequence;
-    status = aeo_b_visit_comp_f_state_phase(buf, length, path, comp, fstate, exit_phase ? 1 : 0,
-                                            compile_action, &builder, &visits);
+    builder.overflow = 0;
+    builder.comp_p_state = 0;
+    status = aeo_b_visit_comp_f_state(buf, length, path, comp, fstate, compile_action, &builder,
+                                      &visits);
     if (status != AEO_B_OK || visits != sequence->action_cnt) {
         memset(sequence, 0, sizeof(*sequence));
         return builder.overflow ? POWER_TOO_MANY_ACTIONS : POWER_INVALID_PROGRAM;
@@ -405,13 +346,6 @@ power_result_t power_compile_aeo_bf_state_phase(const void* buf, size_t length, 
     return POWER_OK;
 }
 
-power_result_t power_compile_aeo_bf_state(const void* buf, size_t length, const char* path,
-                                          uint32_t comp, uint32_t fstate,
-                                          power_sequence_t* sequence)
-{
-    return power_compile_aeo_bf_state_phase(buf, length, path, comp, fstate, 0, sequence);
-}
-
 power_result_t power_compile_aeo_bp_state(const void* buf, size_t length, const char* path,
                                           uint32_t comp, uint32_t set, uint32_t state,
                                           power_pstate_program_t* program)
@@ -422,7 +356,7 @@ power_result_t power_compile_aeo_bp_state(const void* buf, size_t length, const 
     power_sequence_t* sequence;
     uint32_t visits = 0, delay = 0, i;
     size_t path_len;
-    if (!program || !buf || !path || comp >= 32u || set >= 32u || state >= 128u)
+    if (!program || !buf || !path || comp >= 32u || set >= 32u || state >= 32u)
         return POWER_BAD_INPUT;
     memset(program, 0, sizeof(*program));
     sequence = &program->resources;
@@ -435,16 +369,12 @@ power_result_t power_compile_aeo_bp_state(const void* buf, size_t length, const 
         return POWER_INVALID_PROGRAM;
     memcpy(sequence->dev_path, path, path_len + 1u);
     sequence->target_d_state = state;
-    memset(&builder, 0, sizeof(builder));
     builder.sequence = sequence;
-    builder.buf = buf;
-    builder.length = length;
-    builder.path = path;
-    builder.comp = comp;
+    builder.overflow = 0;
     builder.comp_p_state = 1;
     status = aeo_b_visit_comp_p_state(buf, length, path, comp, set, state, compile_action, &builder,
                                       &visits);
-    if (status != AEO_B_OK || visits != builder.top_visits) {
+    if (status != AEO_B_OK || visits != sequence->action_cnt) {
         memset(program, 0, sizeof(*program));
         return builder.overflow ? POWER_TOO_MANY_ACTIONS : POWER_INVALID_PROGRAM;
     }
@@ -475,8 +405,7 @@ static power_result_t rollback(const power_sequence_t* p, power_dev_t* dev,
 
     for (i = started; i > 0u; --i) {
         const power_action_t* a = &p->actions[i - 1u];
-        if (a->kind == POWER_DELAY || a->kind == POWER_PSTATE_SAVE ||
-            a->kind == POWER_PSTATE_RESTORE)
+        if (a->kind == POWER_DELAY)
             continue;
         if (!be->restore(be->ctx, a, &snapshots[i - 1u]) ||
             !be->verify_restored(be->ctx, a, &snapshots[i - 1u]))
@@ -506,7 +435,7 @@ static power_result_t power_execute_mode(const power_sequence_t* sequence, power
         (!be->execute_owned_program &&
          (!be->snapshot || !be->apply || !be->verify || !be->restore || !be->verify_restored)) ||
         !be->supports || !be->verify_current_state || sequence->action_cnt > POWER_MAX_ACTIONS ||
-        (is_comp ? sequence->target_d_state >= 128u : (sequence->target_d_state > 3u))) {
+        (is_comp ? sequence->target_d_state >= 32u : (sequence->target_d_state > 3u))) {
         trace->result = POWER_BAD_INPUT;
         return trace->result;
     }
@@ -538,7 +467,7 @@ static power_result_t power_execute_mode(const power_sequence_t* sequence, power
             goto done;
         }
     } else if (!force_actions && ((!is_comp && dev->current_d_state > 3u) ||
-                                  (is_comp && dev->current_d_state >= 128u))) {
+                                  (is_comp && dev->current_d_state >= 32u))) {
         result = POWER_NO_KNOWN_STATE;
         goto done;
     }
@@ -594,10 +523,9 @@ static power_result_t power_execute_mode(const power_sequence_t* sequence, power
     for (i = 0; i < sequence->action_cnt; ++i) {
         const power_action_t* a = &sequence->actions[i];
         trace->failure_idx = i;
-        if (a->kind == POWER_DELAY || a->kind == POWER_PSTATE_SAVE ||
-            a->kind == POWER_PSTATE_RESTORE) {
-            /* preserve execution order but do not treat elapsed time or PSTATE save/restore
-             * markers as hardware votes with a restorable snapshot. */
+        if (a->kind == POWER_DELAY) {
+            /* preserve execution order but do not treat elapsed time as a hardware vote with a
+             * restorable prior state. */
 
             if (!be->apply(be->ctx, a)) {
                 result = rollback(sequence, dev, be, scratch->snapshots, started, trace,
@@ -715,7 +643,7 @@ power_result_t power_execute_p_state(const power_pstate_program_t* program, cons
     memset(trace, 0, sizeof(*trace));
     trace->failure_idx = UINT32_MAX;
     if (!program || !dev || !comp || !per_set || !backend || !scratch || program->comp >= 32u ||
-        program->set >= 32u || program->state >= 128u ||
+        program->set >= 32u || program->state >= 32u ||
         program->resources.target_d_state != program->state ||
         program->resources.action_cnt > POWER_MAX_ACTIONS || program->resources.dev_path[0] != '\\')
         return (trace->result = POWER_BAD_INPUT);

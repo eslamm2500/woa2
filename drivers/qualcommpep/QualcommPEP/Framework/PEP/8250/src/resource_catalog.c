@@ -703,28 +703,6 @@ const clock_entry_t clocks[] = {
     {"gcc_usb3_sec_phy_aux_clk", "ClockDomain_GCC_SM8250", 1u, "0x0", "0x0"},
     {"gcc_usb3_sec_phy_com_aux_clk", "ClockDomain_GCC_SM8250", 1u, "0x0", "0x0"},
     {"gcc_usb3_sec_phy_pipe_clk", "ClockDomain_GCC_SM8250", 1u, "0x0", "0x0"},
-    /* SM8150/SM8250 GPU0 Phase 2 additions (DISPCC DP/ROT, GPUCC, VIDEOCC, GCC aliases). */
-    {"disp_cc_mdss_dp_aux1_clk", "ClockDomain_DISPCC_DISPCCDP", 0u, "0x0", "0x0"},
-    {"disp_cc_mdss_dp_aux_clk", "ClockDomain_DISPCC_DISPCCDP", 0u, "0x0", "0x0"},
-    {"disp_cc_mdss_dp_crypto1_clk", "ClockDomain_DISPCC_DISPCCDP", 0u, "0x0", "0x0"},
-    {"disp_cc_mdss_dp_crypto_clk", "ClockDomain_DISPCC_DISPCCDP", 0u, "0x0", "0x0"},
-    {"disp_cc_mdss_dp_link1_clk", "ClockDomain_DISPCC_DISPCCDP", 0u, "0x0", "0x0"},
-    {"disp_cc_mdss_dp_link1_intf_clk", "ClockDomain_DISPCC_DISPCCDP", 0u, "0x0", "0x0"},
-    {"disp_cc_mdss_dp_link_clk", "ClockDomain_DISPCC_DISPCCDP", 0u, "0x0", "0x0"},
-    {"disp_cc_mdss_dp_link_intf_clk", "ClockDomain_DISPCC_DISPCCDP", 0u, "0x0", "0x0"},
-    {"disp_cc_mdss_dp_pixel1_clk", "ClockDomain_DISPCC_DISPCCDP", 0u, "0x0", "0x0"},
-    {"disp_cc_mdss_dp_pixel2_clk", "ClockDomain_DISPCC_DISPCCDP", 0u, "0x0", "0x0"},
-    {"disp_cc_mdss_dp_pixel_clk", "ClockDomain_DISPCC_DISPCCDP", 0u, "0x0", "0x0"},
-    {"disp_cc_mdss_rot_clk", "ClockDomain_DISPCC_DISPCCMDSSMDP", 0u, "0x0", "0x0"},
-    {"gcc_usb3_prim_clkref_en", "ClockDomain_GCC_SM8250", 0u, "0x0", "0x0"},
-    {"gcc_usb_phy_cfg_ahb2phy_clk", "ClockDomain_GCC_SM8250", 0u, "0x0", "0x0"},
-    {"gcc_video_axic_clk", "ClockDomain_GCC_SM8250", 0u, "0x0", "0x0"},
-    {"gpu_cc_crc_ahb_clk", "ClockDomain_GPUCC_GPUCCHUB", 0u, "0x0", "0x0"},
-    {"gpu_cc_cx_snoc_dvm_clk", "ClockDomain_GCC_CLOCKDRIVERGENXO", 0u, "0x0", "0x0"},
-    {"video_cc_iris_ahb_clk", "ClockDomain_VIDEOCC_VIDEOCCAHB", 0u, "0x0", "0x0"},
-    {"video_cc_mvs0_core_clk", "ClockDomain_VIDEOCC_VIDEOCCMVS0", 0u, "0x0", "0x0"},
-    {"video_cc_mvs1_core_clk", "ClockDomain_VIDEOCC_VIDEOCCMVS1", 0u, "0x0", "0x0"},
-    {"video_cc_mvsc_core_clk", "ClockDomain_VIDEOCC_VIDEOCCMVS0C", 0u, "0x0", "0x0"},
 #endif
 };
 const unsigned int clock_catalog_cnt = (unsigned int)(sizeof(clocks) / sizeof(clocks[0]));

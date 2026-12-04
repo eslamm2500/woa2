@@ -98,6 +98,3 @@ NTSTATUS tsens_get_history(_Out_writes_to_(capacity, *cnt) tsens_event_t* events
 
 ULONG tsens_get_cnt(VOID);
 ULONG tsens_get_temp_deci_c(VOID);
-LONG tsens_get_max_soc_deci_c(VOID);
-LONG tsens_get_domain_temp_deci_c(_In_ ULONG domain);
-VOID tsens_publish_registry_telemetry(VOID);

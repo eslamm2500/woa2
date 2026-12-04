@@ -13,7 +13,6 @@
 #include "rpmh_irq_pipeline.h"
 #include "rpmh_amc_drain.h"
 #include "gcc.h"
-#include "action_opcode.h"
 #include "config.h"
 #include "commit.h"
 #include "bus.h"
@@ -39,9 +38,6 @@
 #include "pnp_resources.h"
 #include "ufs_cxmx_owner.h"
 #include "ufs_native_provision.h"
-#if defined(PEP_TARGET_8250)
-#include "qmp_win.h"
-#endif
 #include "required.h"
 #include "scalar_required.h"
 #include "group_vote.h"
@@ -142,7 +138,6 @@ typedef struct owners {
     gcc_io_t gcc_io;
     gcc_io_t gpucc_io;
     gcc_io_t tcsr_io;
-    gcc_io_t videocc_io;
     dispcc_t display;
     tlmm_io_t tlmm_io;
     rpmh_tcs_t rpmh;
@@ -165,40 +160,6 @@ typedef struct owners {
         domain_rails_t rails;
         fs_votes_t votes;
     } pcie_domains[2];
-    struct {
-        fs_gdsc_driver_t driver;
-        domain_rails_t rails;
-        fs_votes_t votes;
-    } extra_domains[4]; /* SM8250: cx_gdsc, mvsc_gdsc, mvs0_gdsc, mvs1_gdsc */
-#if defined(PEP_TARGET_8250)
-    struct {
-        fs_gdsc_driver_t driver;
-        domain_rails_t rails;
-        fs_votes_t votes;
-    } usb_domain; /* SM8250: usb30_prim_gdsc */
-#endif
-    struct {
-        char path[256];
-        uint32_t action;
-        uint32_t notify;
-        uint8_t active;
-        uint8_t state;
-    } wa_gemnoc;
-    BOOLEAN gpu_display_keep_on;
-    BOOLEAN pcie_keep_on;
-    BOOLEAN usb_typec_keep_on;
-    BOOLEAN audio_keep_on;
-    BOOLEAN tert_tdm_pin_init;
-    BOOLEAN enable_qmp_load_state;
-    BOOLEAN wcn_vote_ldo16a;
-    BOOLEAN wcn_ldo16a_voted;
-    BOOLEAN usb_ldo2a_voted;
-    BOOLEAN pcie_ldo5a_voted;
-    BOOLEAN pcie_ldo9a_voted;
-#if defined(PEP_TARGET_8250)
-    BOOLEAN audio_clock_voted[6];
-    BOOLEAN audio_icb_voted[2];
-#endif
     PCALLBACK_OBJECT domain_notification;
     ufs_native_scope_t ufs_native;
     group_vote_t* ufs_group_votes[2]; /* desc sets 1 and 2 */
@@ -222,8 +183,6 @@ typedef struct owners {
     clock_client_t clock_clients[CLOCK_CLIENT_MAX];
     ULONG clock_programmed_hz[CLOCK_TABLE_MAX];
     UCHAR clock_uncertain[CLOCK_TABLE_MAX];
-    UCHAR clock_kept_on[CLOCK_TABLE_MAX];
-    UCHAR clock_virtual_on[CLOCK_TABLE_MAX];
     /* sticky once a TLMM transaction may have touched hardware without a verified rollback. d0
      * revalidation must never convert an unknown pin state into an owner simply by reading a
      * stable value. */
@@ -254,7 +213,6 @@ typedef struct win_backend_instance {
 /* one backend per PEP0 FDO; PnP serializes prepare/release/Surprise. */
 static win_backend_instance_t* g_win_backend;
 static volatile LONG g_win_backend_generation;
-static BOOLEAN g_verbose_trace = FALSE;
 /* unverified IRQ cleanup pins the owner for the driver lifetime and forbids another
  * attach; never free its MMIO or lock. */
 
@@ -325,22 +283,6 @@ static int tcsr_write(void* ctx, uint32_t offset, uint32_t value)
            mmio_write32(&o->mmio.tcsr, relative, value);
 }
 
-static int videocc_read(void* ctx, uint32_t offset, uint32_t* value)
-{
-    owners_t* o = (owners_t*)ctx;
-    uint32_t relative;
-    return o && clock_window_offset(CLOCK_CTL_VIDEOCC, offset, &relative) &&
-           mmio_read32(&o->mmio.videocc, relative, (ULONG*)value);
-}
-
-static int videocc_write(void* ctx, uint32_t offset, uint32_t value)
-{
-    owners_t* o = (owners_t*)ctx;
-    uint32_t relative;
-    return o && clock_window_offset(CLOCK_CTL_VIDEOCC, offset, &relative) &&
-           mmio_write32(&o->mmio.videocc, relative, value);
-}
-
 static int dispcc_read32(void* ctx, uint32_t offset, uint32_t* value)
 {
     return mmio_read32(&((owners_t*)ctx)->mmio.dispcc, offset, (ULONG*)value);
@@ -392,100 +334,16 @@ static const gcc_io_t* clock_io(owners_t* o, const gcc_clock_t* clock)
                            o->mmio.dispcc.bytes == window->bytes && !o->display.quarantined
                        ? &o->display.clocks
                        : NULL;
-        case CLOCK_CTL_VIDEOCC:
-            return o->mmio.videocc.base && o->mmio.videocc.physical == window->physical &&
-                           o->mmio.videocc.bytes == window->bytes
-                       ? &o->videocc_io
-                       : NULL;
         default:
             return NULL;
     }
 }
 
-static LONG clock_idx_ptr(const gcc_clock_t* clock)
-{
-    if (!clock || clock < gcc_clocks || clock >= gcc_clocks + gcc_clock_cnt)
-        return -1;
-    return (LONG)(clock - gcc_clocks);
-}
-
-static int is_pcie0_clock_name(const char* name)
-{
-    return name &&
-           (strncmp(name, "gcc_pcie_0_", 11) == 0 ||
-            strcmp(name, "gcc_pcie0_phy_refgen_clk") == 0 ||
-            strcmp(name, "gcc_pcie_phy_aux_clk") == 0 ||
-            strcmp(name, "gcc_aggre_noc_pcie_tbu_clk") == 0 ||
-            strcmp(name, "pcie_0_gdsc") == 0);
-}
-
-static int is_usb_typec_clock_name(const char* name)
-{
-    return name &&
-           (strncmp(name, "gcc_usb30_prim_", 15) == 0 ||
-            strncmp(name, "gcc_usb3_prim_", 14) == 0 ||
-            strcmp(name, "gcc_aggre_usb3_prim_axi_clk") == 0 ||
-            strcmp(name, "gcc_cfg_noc_usb3_prim_axi_clk") == 0 ||
-            strcmp(name, "gcc_usb_phy_cfg_ahb2phy_clk") == 0 ||
-            strcmp(name, "usb30_prim_gdsc") == 0);
-}
-
-static int is_audio_clock_name(const char* name)
-{
-    return name &&
-           (strcmp(name, "gcc_qupv3_wrap0_s1_clk") == 0 ||
-            strcmp(name, "gcc_qupv3_wrap0_s3_clk") == 0 ||
-            strcmp(name, "gcc_qupv3_wrap_0_m_ahb_clk") == 0 ||
-            strcmp(name, "gcc_qupv3_wrap_0_s_ahb_clk") == 0 ||
-            strcmp(name, "gcc_qupv3_wrap0_core_clk") == 0 ||
-            strcmp(name, "gcc_qupv3_wrap0_core_2x_clk") == 0);
-}
-
-static int is_keep_on_clock(const owners_t* o, const gcc_clock_t* clock)
-{
-    if (!o || !clock)
-        return 0;
-    if (o->gpu_display_keep_on &&
-        (clock->controller == CLOCK_CTL_DISPCC || strncmp(clock->name, "gcc_disp_", 9) == 0))
-        return 1;
-    if (o->pcie_keep_on && clock->controller == CLOCK_CTL_GCC &&
-        is_pcie0_clock_name(clock->name))
-        return 1;
-    if (o->usb_typec_keep_on && clock->controller == CLOCK_CTL_GCC &&
-        is_usb_typec_clock_name(clock->name))
-        return 1;
-    if (o->audio_keep_on && clock->controller == CLOCK_CTL_GCC &&
-        is_audio_clock_name(clock->name))
-        return 1;
-    return 0;
-}
-
-static int clock_read_raw(owners_t* o, const gcc_clock_t* clock, gcc_state_t* state)
-{
-    const gcc_io_t* io = clock_io(o, clock);
-    LONG ci = clock_idx_ptr(clock);
-    if (!io || ci < 0)
-        return 0;
-    if (clock->controller == CLOCK_CTL_DISPCC ? !dispcc_read(&o->display, clock, state)
-                                              : gcc_readback(io, clock, state) != GCC_OK)
-        return 0;
-    if (clock->kind == GCC_KIND_VIRTUAL)
-        state->enabled = o->clock_virtual_on[ci] ? 1u : 0u;
-    return 1;
-}
-
 static int clock_read(owners_t* o, const gcc_clock_t* clock, gcc_state_t* state)
 {
-    LONG ci = clock_idx_ptr(clock);
-    if (!clock_read_raw(o, clock, state))
-        return 0;
-    if (ci >= 0 && (ULONG)ci < CLOCK_TABLE_MAX && o->clock_kept_on[ci] &&
-        is_keep_on_clock(o, clock)) {
-        if (!state->enabled)
-            return 0;
-        state->enabled = 0u;
-    }
-    return 1;
+    const gcc_io_t* io = clock_io(o, clock);
+    return io && (clock->controller == CLOCK_CTL_DISPCC ? dispcc_read(&o->display, clock, state)
+                                                        : gcc_readback(io, clock, state) == GCC_OK);
 }
 
 static void io_barrier(void* c)
@@ -1396,8 +1254,7 @@ static int win_io_tlmm_cfg(void* ctx, const tlmm_gpio_t* config)
         return ok;
     }
 #endif
-    if (g_verbose_trace)
-        DbgPrintEx(DPFLTR_IHVDRIVER_ID, DPFLTR_INFO_LEVEL, "qcpep: TLMM> pin=%lu func=%lu dir=%lu pull=%lu drive=%lu\n", (ULONG)config->pin, (ULONG)config->function, (ULONG)config->direction, (ULONG)config->pull, (ULONG)config->drive);
+    DbgPrintEx(DPFLTR_IHVDRIVER_ID, DPFLTR_INFO_LEVEL, "qcpep: TLMM> pin=%lu func=%lu dir=%lu pull=%lu drive=%lu\n", (ULONG)config->pin, (ULONG)config->function, (ULONG)config->direction, (ULONG)config->pull, (ULONG)config->drive);
     r = tlmm_apply(&o->tlmm_io, config);
     if (r == TLMM_ROLLBACK_FAILED) {
         /* rollback was impossible or not verified after a hardware write. Quarantine the entire
@@ -1548,34 +1405,6 @@ static void clock_aggregate(owners_t* o, ULONG ci, int* enabled, ULONG* max_hz)
     }
 }
 
-#if defined(PEP_TARGET_8250)
-/* SM8250 DISPCC uses independent RCGs per clock domain without CESTA CRM bandwidth nodes. */
-static ULONG clock_domain_rate(owners_t* o, const gcc_clock_t* clk, int* active)
-{
-    ULONG i, maximum = 0u;
-    *active = 0;
-    if (!clk)
-        return 0u;
-    if (clk->domain_idx < 0) {
-        LONG ci = clock_idx_ptr(clk);
-        if (ci >= 0)
-            clock_aggregate(o, (ULONG)ci, active, &maximum);
-        return *active ? maximum : 0u;
-    }
-    for (i = 0u; i < gcc_clock_cnt; ++i) {
-        ULONG rate;
-        int enabled;
-        if (gcc_clocks[i].controller != clk->controller ||
-            gcc_clocks[i].domain_idx != clk->domain_idx)
-            continue;
-        clock_aggregate(o, i, &enabled, &rate);
-        *active |= enabled;
-        if (enabled && rate > maximum)
-            maximum = rate;
-    }
-    return maximum;
-}
-#else
 /* One CRM bandwidth node serves every branch of the MDP RCG. */
 static ULONG display_rate(owners_t* o, int* active)
 {
@@ -1593,7 +1422,6 @@ static ULONG display_rate(owners_t* o, int* active)
     }
     return maximum;
 }
-#endif
 
 /* when the old and new aggregates are identical and active, re-attest the retained
  * physical vote without writing the same CBCR. failed re-attestation rejects the new
@@ -1610,38 +1438,10 @@ static int clock_apply_aggregate(owners_t* o, ULONG ci, int previously_enabled, 
     if (!io || o->clock_uncertain[ci])
         return 0;
     clock_aggregate(o, ci, &any_enabled, &max_hz);
-    if (clk->kind == GCC_KIND_VIRTUAL) {
-        o->clock_virtual_on[ci] = any_enabled ? 1u : 0u;
-        if (previously_enabled && any_enabled && previous_hz == max_hz) {
-            result = gcc_verify_retained_vote(io, clk, o->clock_programmed_hz[ci]);
-            return result == GCC_COMMIT_OK;
-        }
-        result = gcc_commit_branch_vote_ex(io, clk, 0u, any_enabled, &o->clock_programmed_hz[ci],
-                                           &diag);
-        if (result == GCC_COMMIT_UNCERTAIN)
-            o->clock_uncertain[ci] = 1u;
-        return result == GCC_COMMIT_OK;
-    }
-    if (!any_enabled && is_keep_on_clock(o, clk)) {
-        gcc_state_t raw_st;
-        if (clock_read_raw(o, clk, &raw_st) && raw_st.enabled) {
-            o->clock_kept_on[ci] = 1u;
-            return 1;
-        }
-    }
-    o->clock_kept_on[ci] = 0u;
     if (clk->controller == CLOCK_CTL_DISPCC) {
         int active = 0;
-#if defined(PEP_TARGET_8250)
-        ULONG rate = dispcc_rate_group(clk) ? clock_domain_rate(o, clk, &active) : 0u;
-        int update_rate = rate != 0u;
-        if (rate == 0u && !active && !o->gpu_display_keep_on)
-            update_rate = 1;
-#else
         ULONG rate = dispcc_rate_group(clk) ? display_rate(o, &active) : 0u;
-        int update_rate = rate != 0u || !active;
-#endif
-        result = dispcc_commit(&o->display, clk, rate, any_enabled, 0, update_rate,
+        result = dispcc_commit(&o->display, clk, rate, any_enabled, 0, rate != 0u || !active,
                                &o->clock_programmed_hz[ci]);
         if (result == GCC_COMMIT_UNCERTAIN)
             o->clock_uncertain[ci] = 1u;
@@ -1685,46 +1485,20 @@ static int clock_apply_freq(owners_t* o, ULONG ci, ULONG hz)
 {
     const gcc_clock_t* clk = &gcc_clocks[ci];
     const gcc_io_t* io = clock_io(o, clk);
-    const gcc_domain_t* dom = gcc_clock_domain(clk);
     gcc_commit_result_t result;
     gcc_commit_diag_t diag;
-    gcc_state_t raw_st;
     ULONG active_hz;
     int enabled;
     clock_aggregate(o, ci, &enabled, &active_hz);
-    if (!io || o->clock_uncertain[ci])
+    if (!io || !hz || o->clock_uncertain[ci])
         return 0;
     /* commit the active aggregate; a lower caller request is still valid while a different
      * client holds a higher minimum. */
     if (active_hz > hz)
         hz = active_hz;
-    if (clk->kind == GCC_KIND_VIRTUAL || !dom ||
-        (dom->flags & (GCC_DOMAIN_READ_ONLY | GCC_DOMAIN_NO_RCG))) {
-        if (!clock_read_raw(o, clk, &raw_st))
-            return 0;
-        o->clock_programmed_hz[ci] = hz;
-        return 1;
-    }
-    if (hz == 0u) {
-        if (!clock_read_raw(o, clk, &raw_st))
-            return 0;
-        if (is_keep_on_clock(o, clk) && raw_st.enabled) {
-            o->clock_programmed_hz[ci] = 0u;
-            return 1;
-        }
-        hz = enabled ? 19200000u : 0u;
-        if (!hz) {
-            o->clock_programmed_hz[ci] = 0u;
-            return 1;
-        }
-    }
     if (clk->controller == CLOCK_CTL_DISPCC) {
         int active;
-#if defined(PEP_TARGET_8250)
-        ULONG shared = clock_domain_rate(o, clk, &active);
-#else
         ULONG shared = display_rate(o, &active);
-#endif
         if (shared > hz)
             hz = shared;
         result = dispcc_commit(&o->display, clk, hz, enabled, 1, 1, &o->clock_programmed_hz[ci]);
@@ -1746,45 +1520,21 @@ static int win_io_clock_supported(void* ctx, const power_action_t* a)
 {
     owners_t* o = owners_of(ctx);
     const gcc_clock_t* clock;
-    const gcc_domain_t* dom;
     const gcc_freq_t* frequency;
     int ok;
     if (!o || !a || a->kind != POWER_CLOCK || !(clock = gcc_find_req_clock(a->u.clock.name)) ||
         !owners_lock_live(o, LIVE_CLOCK))
         return 0;
-    dom = gcc_clock_domain(clock);
-    if (a->u.clock.vote == CLOCK_OP_RESET_ASSERT || a->u.clock.vote == CLOCK_OP_RESET_DEASSERT) {
-        ok = a->u.clock.extra_cnt == 0u && clock_io(o, clock) != NULL;
-    } else if (clock->kind == GCC_KIND_VIRTUAL) {
-        ok = clock_io(o, clock) != NULL &&
-             (a->u.clock.vote == 1u || a->u.clock.vote == 2u || a->u.clock.vote == 3u ||
-              a->u.clock.vote == 8u);
-    } else if (clock->controller == CLOCK_CTL_DISPCC) {
+    if (clock->controller == CLOCK_CTL_DISPCC) {
         ok = !o->display.quarantined && clock_io(o, clock) &&
              (a->u.clock.vote == 1u || a->u.clock.vote == 2u ||
-              ((a->u.clock.vote == 3u || a->u.clock.vote == 8u) &&
-               ((dispcc_rate_group(clock) && dispcc_probe(&o->display) &&
-                 (a->u.clock.extra[0] == 0u ||
-#if defined(PEP_TARGET_8250)
-                  (gcc_select_freq(clock, a->u.clock.extra[0], &frequency) == GCC_OK &&
-                   frequency && frequency->hz >= a->u.clock.extra[0])
-#else
-                  a->u.clock.extra[0] <= 650000000u
-#endif
-                 )) ||
-                (!dom || (dom->flags & (GCC_DOMAIN_READ_ONLY | GCC_DOMAIN_NO_RCG))))));
-    } else if (a->u.clock.vote == 3u || a->u.clock.vote == 8u) {
-        if (!dom || (dom->flags & (GCC_DOMAIN_READ_ONLY | GCC_DOMAIN_NO_RCG)))
-            ok = clock_io(o, clock) != NULL;
-        else if (a->u.clock.vote == 3u && a->u.clock.extra[0] == 0u)
-            ok = clock_io(o, clock) != NULL;
-        else
-            ok = clock_io(o, clock) != NULL &&
-                 gcc_select_freq(clock, a->u.clock.extra[0], &frequency) == GCC_OK && frequency &&
-                 frequency->hz >= a->u.clock.extra[0];
-    } else {
-        ok = clock_io(o, clock) != NULL;
-    }
+              ((a->u.clock.vote == 3u || a->u.clock.vote == 8u) && dispcc_rate_group(clock) &&
+               a->u.clock.extra[0] <= 650000000u && dispcc_probe(&o->display)));
+    } else if (a->u.clock.vote == 3u || a->u.clock.vote == 8u)
+        ok = gcc_select_freq(clock, a->u.clock.extra[0], &frequency) == GCC_OK && frequency &&
+             frequency->hz == a->u.clock.extra[0];
+    else
+        ok = 1;
     owners_unlock(o);
     return ok;
 }
@@ -1813,17 +1563,6 @@ static int win_io_clock_client_snapshot(void* ctx, const char* path, const char*
 static int clock_group_present(owners_t* o, ULONG ci)
 {
     ULONG i;
-#if defined(PEP_TARGET_8250)
-    int32_t dom = gcc_clocks[ci].domain_idx;
-    uint32_t ctl = gcc_clocks[ci].controller;
-    for (i = 0u; i < CLOCK_CLIENT_MAX; ++i) {
-        clock_client_t* c = &o->clock_clients[i];
-        if (c->in_use && (c->enable || c->hz) &&
-            (c->clock_idx == ci || (dom >= 0 && gcc_clocks[c->clock_idx].controller == ctl &&
-                                    gcc_clocks[c->clock_idx].domain_idx == dom)))
-            return 1;
-    }
-#else
     int group = dispcc_rate_group(&gcc_clocks[ci]);
     for (i = 0u; i < CLOCK_CLIENT_MAX; ++i) {
         clock_client_t* c = &o->clock_clients[i];
@@ -1831,7 +1570,6 @@ static int clock_group_present(owners_t* o, ULONG ci)
             (c->clock_idx == ci || (group && dispcc_rate_group(&gcc_clocks[c->clock_idx]))))
             return 1;
     }
-#endif
     return 0;
 }
 
@@ -1870,36 +1608,13 @@ static int win_io_clock_client_restore(void* ctx, const char* path, const char* 
     if (!clock_group_present(o, (ULONG)ci)) {
         enabled = (int)((physical >> 33) & 1u);
         hz = (ULONG)physical;
-        if (clock->kind == GCC_KIND_VIRTUAL) {
-            o->clock_virtual_on[ci] = enabled ? 1u : 0u;
-            result = gcc_commit_branch_vote(io, clock, 0u, enabled, &o->clock_programmed_hz[ci]);
-        } else if (!enabled && is_keep_on_clock(o, clock)) {
-            gcc_state_t raw_st;
-            if (clock_read_raw(o, clock, &raw_st) && raw_st.enabled) {
-                o->clock_kept_on[ci] = 1u;
-                result = GCC_COMMIT_OK;
-            } else {
-                o->clock_kept_on[ci] = 0u;
-                result = clock->controller == CLOCK_CTL_DISPCC
-                             ? dispcc_branch_restore(&o->display, clock, enabled)
-                             : gcc_commit_branch_vote(io, clock, hz, enabled,
-                                                      &o->clock_programmed_hz[ci]);
-            }
-        } else {
-            o->clock_kept_on[ci] = 0u;
-            if (clock->controller == CLOCK_CTL_DISPCC) {
-                /* The saved CRM banks belong to the software voter, not the physical aggregate. */
-                result = dispcc_branch_restore(&o->display, clock, enabled);
-                if (result == GCC_COMMIT_OK && dispcc_rate_group(clock))
-                    result = dispcc_rate_restore(&o->display, &values[1]);
-            } else {
-                const gcc_domain_t* dom = gcc_clock_domain(clock);
-                if (dom && (dom->flags & (GCC_DOMAIN_READ_ONLY | GCC_DOMAIN_NO_RCG)))
-                    hz = 0u;
-                result =
-                    gcc_commit_branch_vote(io, clock, hz, enabled, &o->clock_programmed_hz[ci]);
-            }
-        }
+        if (clock->controller == CLOCK_CTL_DISPCC) {
+            /* The saved CRM banks belong to the software voter, not the physical aggregate. */
+            result = dispcc_branch_restore(&o->display, clock, enabled);
+            if (result == GCC_COMMIT_OK && dispcc_rate_group(clock))
+                result = dispcc_rate_restore(&o->display, &values[1]);
+        } else
+            result = gcc_commit_branch_vote(io, clock, hz, enabled, &o->clock_programmed_hz[ci]);
         ok = result == GCC_COMMIT_OK;
         if (result == GCC_COMMIT_UNCERTAIN)
             o->clock_uncertain[ci] = 1u;
@@ -1919,7 +1634,6 @@ static int win_io_clock_client_verify(void* ctx, const char* path, const char* n
 {
     owners_t* o = owners_of(ctx);
     const gcc_clock_t* clock;
-    const gcc_domain_t* dom;
     gcc_state_t a, b;
     uint64_t current[4];
     LONG ci = clock_idx(name);
@@ -1928,35 +1642,22 @@ static int win_io_clock_client_verify(void* ctx, const char* path, const char* n
     if (!o || !values || ci < 0 || (ULONG)ci >= CLOCK_TABLE_MAX || !owners_lock_live(o, LIVE_CLOCK))
         return 0;
     clock = &gcc_clocks[ci];
-    dom = gcc_clock_domain(clock);
     ok = win_io_clock_client_snapshot(ctx, path, name, current) && current[0] == values[0] &&
          clock_read(o, clock, &a) && clock_read(o, clock, &b);
     clock_aggregate(o, (ULONG)ci, &enabled, &hz);
     if (!clock_group_present(o, (ULONG)ci)) {
         enabled = (int)((physical >> 33) & 1u);
         if (dispcc_rate_group(clock))
-#if defined(PEP_TARGET_8250)
-            ok = ok && current[1] == values[1] && current[2] == values[2] && current[3] == values[3];
-#else
             ok = ok && ((current[1] ^ values[1]) & UINT64_C(0x20003fff)) == 0u &&
                  current[2] == values[2] && current[3] == values[3];
-#endif
         else
             hz = (ULONG)physical;
     }
-    if (ok && o->clock_kept_on[ci] && !enabled) {
-        ok = a.enabled == 0u && b.enabled == 0u;
-    } else if (ok && clock->controller == CLOCK_CTL_DISPCC) {
+    if (ok && clock->controller == CLOCK_CTL_DISPCC)
         ok = a.enabled == enabled && b.enabled == enabled &&
-             (!enabled ||
-              (dom && (dom->flags & (GCC_DOMAIN_READ_ONLY | GCC_DOMAIN_NO_RCG))
-                   ? dispcc_verify(&o->display, clock, 0u)
-                   : dispcc_verify(&o->display, clock, hz)));
-    } else if (ok) {
-        int check_hz = hz != 0u && clock->kind != GCC_KIND_VIRTUAL && dom &&
-                       !(dom->flags & (GCC_DOMAIN_READ_ONLY | GCC_DOMAIN_NO_RCG));
-        ok = a.enabled == enabled && b.enabled == enabled && (!check_hz || (a.hz == hz && b.hz == hz));
-    }
+             (!enabled || dispcc_verify(&o->display, clock, hz));
+    else if (ok)
+        ok = a.enabled == enabled && b.enabled == enabled && (!hz || (a.hz == hz && b.hz == hz));
     owners_unlock(o);
     return ok;
 }
@@ -1976,41 +1677,19 @@ static int win_io_clock_known(void* ctx, const char* clock_name)
     return known;
 }
 
-static uint32_t clock_cfg_selector(const char* clock_name)
-{
-    if (!clock_name)
-        return 0u;
-    if (!strcmp(clock_name, clock_ufs_ice))
-        return UFS_ICE_CONFIG_FORCE_ON;
-    if (clock_config_rule(clock_name, UFS_ICE_CONFIG_FORCE_ON))
-        return UFS_ICE_CONFIG_FORCE_ON;
-    if (clock_config_rule(clock_name, 0x14u))
-        return 0x14u;
-    if (clock_config_rule(clock_name, 0x08u))
-        return 0x08u;
-    if (clock_config_rule(clock_name, 0x0Cu))
-        return 0x0Cu;
-    if (clock_config_rule(clock_name, 0x12u))
-        return 0x12u;
-    return 0u;
-}
-
 static int win_io_clock_config_readback(void* ctx, const char* clock_name, uint32_t* force_on)
 {
     owners_t* o = owners_of(ctx);
     LONG ci = clock_idx(clock_name);
-    const gcc_io_t* io;
-    uint32_t selector;
     int ok;
     if (!o || !force_on || ci < 0 || (ULONG)ci >= CLOCK_TABLE_MAX ||
         !owners_lock_live(o, LIVE_CLOCK))
         return 0;
-    if (o->clock_uncertain[ci] || !(io = clock_io(o, &gcc_clocks[ci])) ||
-        !(selector = clock_cfg_selector(clock_name))) {
+    if (o->clock_uncertain[ci]) {
         owners_unlock(o);
         return 0;
     }
-    ok = gcc_clock_cfg_get(io, clock_name, selector, force_on);
+    ok = gcc_ufs_ice_mem_core_get(&o->gcc_io, clock_name, force_on);
     owners_unlock(o);
     return ok;
 }
@@ -2019,17 +1698,14 @@ static int win_io_clock_config_write(void* ctx, const char* clock_name, uint32_t
 {
     owners_t* o = owners_of(ctx);
     LONG ci = clock_idx(clock_name);
-    const gcc_io_t* io;
-    uint32_t selector;
     gcc_config_result_t r;
     if (!o || ci < 0 || (ULONG)ci >= CLOCK_TABLE_MAX || !owners_lock_live(o, LIVE_CLOCK))
         return 0;
-    if (o->clock_uncertain[ci] || !(io = clock_io(o, &gcc_clocks[ci])) ||
-        !(selector = clock_cfg_selector(clock_name))) {
+    if (o->clock_uncertain[ci]) {
         owners_unlock(o);
         return 0;
     }
-    r = gcc_clock_cfg_set(io, clock_name, selector, force_on);
+    r = gcc_ufs_ice_mem_core_set(&o->gcc_io, clock_name, force_on);
     if (r == GCC_CONFIG_UNCERTAIN) {
         o->clock_uncertain[ci] = 1u;
         TraceEvents(TRACE_LEVEL_ERROR, TRACE_CLOCK,
@@ -2055,13 +1731,6 @@ static int win_io_clock_apply(void* ctx, const char* path, const power_action_t*
     if (o->clock_uncertain[ci] || !clock_io(o, &gcc_clocks[ci])) {
         owners_unlock(o);
         return 0;
-    }
-    if (action->u.clock.vote == CLOCK_OP_RESET_ASSERT ||
-        action->u.clock.vote == CLOCK_OP_RESET_DEASSERT) {
-        gcc_state_t st;
-        ok = action->u.clock.extra_cnt == 0u && clock_read_raw(o, &gcc_clocks[ci], &st);
-        owners_unlock(o);
-        return ok;
     }
     clock_aggregate(o, (ULONG)ci, &previously_enabled, &previous_hz);
     existed = clock_client(o, path, (ULONG)ci, 0) != NULL;
@@ -2423,186 +2092,6 @@ static int win_io_bus_withdraw(void* ctx, const char* path, const char* master, 
     owners_unlock(o);
     return ok;
 }
-
-#if defined(PEP_TARGET_8250)
-static const char* const g_audio_qup0_clocks[6] = {
-    "gcc_qupv3_wrap0_core_clk",
-    "gcc_qupv3_wrap0_core_2x_clk",
-    "gcc_qupv3_wrap_0_s_ahb_clk",
-    "gcc_qupv3_wrap_0_m_ahb_clk",
-    "gcc_qupv3_wrap0_s1_clk",
-    "gcc_qupv3_wrap0_s3_clk",
-};
-
-static const struct {
-    const char* master;
-    const char* slave;
-} g_audio_qup0_icb[2] = {
-    {"ICBID_MASTER_APPSS_PROC", "ICBID_SLAVE_QUP_0"},
-    {"ICBID_MASTER_QUP_0", "ICBID_SLAVE_EBI1"},
-};
-
-static void audio_apply_keep_on(hwio_win_ctx_t* io, owners_t* o)
-{
-    ULONG i;
-    for (i = 0u; i < (ULONG)(sizeof(g_audio_qup0_clocks) / sizeof(g_audio_qup0_clocks[0])); ++i) {
-        power_action_t act;
-        int ok;
-        RtlZeroMemory(&act, sizeof(act));
-        act.kind = POWER_CLOCK;
-        (void)RtlStringCbCopyA(act.u.clock.name, sizeof(act.u.clock.name),
-                               g_audio_qup0_clocks[i]);
-        act.u.clock.vote = 1u;
-        ok = win_io_clock_apply(io, "\\_SB.PEP0.AUD", &act);
-        o->audio_clock_voted[i] = ok ? TRUE : FALSE;
-        if (ok) {
-            TraceEvents(TRACE_LEVEL_INFORMATION, TRACE_CLOCK, "audio: clock %s vote ok=%d",
-                        g_audio_qup0_clocks[i], ok);
-        } else {
-            TraceEvents(TRACE_LEVEL_WARNING, TRACE_CLOCK, "audio: clock %s vote ok=%d",
-                        g_audio_qup0_clocks[i], ok);
-        }
-    }
-    for (i = 0u; i < (ULONG)(sizeof(g_audio_qup0_icb) / sizeof(g_audio_qup0_icb[0])); ++i) {
-        power_action_t act;
-        int ok;
-        RtlZeroMemory(&act, sizeof(act));
-        act.kind = POWER_ICB;
-        (void)RtlStringCbCopyA(act.u.icb.master, sizeof(act.u.icb.master),
-                               g_audio_qup0_icb[i].master);
-        (void)RtlStringCbCopyA(act.u.icb.slave, sizeof(act.u.icb.slave),
-                               g_audio_qup0_icb[i].slave);
-        act.u.icb.average = 1000000ull;
-        act.u.icb.peak = 1000000ull;
-        ok = win_io_bus_vote(io, "\\_SB.PEP0.AUD", &act);
-        o->audio_icb_voted[i] = ok ? TRUE : FALSE;
-        if (ok) {
-            TraceEvents(TRACE_LEVEL_INFORMATION, TRACE_RESOURCE, "audio: ICB %s->%s vote ok=%d",
-                        g_audio_qup0_icb[i].master, g_audio_qup0_icb[i].slave, ok);
-        } else {
-            TraceEvents(TRACE_LEVEL_WARNING, TRACE_RESOURCE, "audio: ICB %s->%s vote ok=%d",
-                        g_audio_qup0_icb[i].master, g_audio_qup0_icb[i].slave, ok);
-        }
-    }
-}
-
-static void audio_withdraw_keep_on(hwio_win_ctx_t* io, owners_t* o)
-{
-    ULONG idx = (ULONG)(sizeof(g_audio_qup0_icb) / sizeof(g_audio_qup0_icb[0]));
-    while (idx > 0u) {
-        --idx;
-        if (o->audio_icb_voted[idx]) {
-            (void)win_io_bus_withdraw(io, "\\_SB.PEP0.AUD", g_audio_qup0_icb[idx].master,
-                                      g_audio_qup0_icb[idx].slave);
-            o->audio_icb_voted[idx] = FALSE;
-        }
-    }
-    idx = (ULONG)(sizeof(g_audio_qup0_clocks) / sizeof(g_audio_qup0_clocks[0]));
-    while (idx > 0u) {
-        --idx;
-        if (o->audio_clock_voted[idx]) {
-            (void)win_io_clock_withdraw(io, "\\_SB.PEP0.AUD", g_audio_qup0_clocks[idx]);
-            o->audio_clock_voted[idx] = FALSE;
-        }
-    }
-}
-
-static void audio_init_tert_tdm_pins(hwio_win_ctx_t* io)
-{
-    /* SM8250 pipa tert_tdm (mi2s2): GPIO 133/134/135 = func 1, GPIO 137 = func 3 (not func 1 = sec_mi2s);
-     * 8 mA drive (hw field 3), bias-disable (pull=0), output-high on sck (133) and ws (135). */
-    static const tlmm_gpio_t tert_tdm_pins[4] = {
-        {133u, 1u, 1u, 1u, 0u, 3u},
-        {134u, 0u, 1u, 0u, 0u, 3u},
-        {135u, 1u, 1u, 1u, 0u, 3u},
-        {137u, 0u, 3u, 0u, 0u, 3u},
-    };
-    ULONG i;
-    for (i = 0u; i < (ULONG)(sizeof(tert_tdm_pins) / sizeof(tert_tdm_pins[0])); ++i) {
-        int ok = win_io_tlmm_cfg(io, &tert_tdm_pins[i]);
-        if (ok) {
-            TraceEvents(TRACE_LEVEL_INFORMATION, TRACE_RESOURCE,
-                        "audio: tert_tdm pin=%lu func=%lu ok=%d", (ULONG)tert_tdm_pins[i].pin,
-                        (ULONG)tert_tdm_pins[i].function, ok);
-        } else {
-            TraceEvents(TRACE_LEVEL_WARNING, TRACE_RESOURCE,
-                        "audio: tert_tdm pin=%lu func=%lu ok=%d", (ULONG)tert_tdm_pins[i].pin,
-                        (ULONG)tert_tdm_pins[i].function, ok);
-        }
-    }
-}
-
-static void qmp_probe_aop_msgram(WDFDEVICE dev)
-{
-    PHYSICAL_ADDRESS pa;
-    PUCHAR base;
-    ULONG magic, version, features, remote_link, remote_ch;
-    ULONG local_link, local_ch, local_size, local_off;
-    int valid_hdr, remote_up;
-
-    pa.QuadPart = 0x0C300000LL;
-    base = (PUCHAR)MmMapIoSpaceEx(pa, 0x1000u, PAGE_READONLY | PAGE_NOCACHE);
-    if (!base) {
-        TraceEvents(TRACE_LEVEL_WARNING, TRACE_RESOURCE,
-                    "qmp: AOP MSGRAM probe map failed pa=0x0C300000");
-        return;
-    }
-    KeMemoryBarrier();
-    magic = READ_REGISTER_ULONG((volatile ULONG*)(base + 0x00u));
-    version = READ_REGISTER_ULONG((volatile ULONG*)(base + 0x04u));
-    features = READ_REGISTER_ULONG((volatile ULONG*)(base + 0x08u));
-    remote_link = READ_REGISTER_ULONG((volatile ULONG*)(base + 0x0Cu));
-    remote_ch = READ_REGISTER_ULONG((volatile ULONG*)(base + 0x14u));
-    local_link = READ_REGISTER_ULONG((volatile ULONG*)(base + 0x24u));
-    local_ch = READ_REGISTER_ULONG((volatile ULONG*)(base + 0x2Cu));
-    local_size = READ_REGISTER_ULONG((volatile ULONG*)(base + 0x34u));
-    local_off = READ_REGISTER_ULONG((volatile ULONG*)(base + 0x38u));
-    MmUnmapIoSpace(base, 0x1000u);
-
-    valid_hdr = (magic == 0x4D41494Cu && version == 1u);
-    remote_up = (valid_hdr && remote_link == 0x0000FFFFu);
-    if (valid_hdr) {
-        TraceEvents(TRACE_LEVEL_INFORMATION, TRACE_RESOURCE,
-                    "qmp: aop-probe magic=0x%08lX ver=%lu feat=0x%08lX rlink=0x%08lX "
-                    "rch=0x%08lX llink=0x%08lX lch=0x%08lX loff=0x%08lX lsz=0x%08lX remote_up=%d",
-                    magic, version, features, remote_link, remote_ch, local_link, local_ch,
-                    local_off, local_size, remote_up);
-    } else {
-        TraceEvents(TRACE_LEVEL_WARNING, TRACE_RESOURCE,
-                    "qmp: aop-probe invalid header magic=0x%08lX ver=%lu feat=0x%08lX "
-                    "rlink=0x%08lX (state untouched)",
-                    magic, version, features, remote_link);
-        return;
-    }
-
-    if (remote_up && dev && qmp_win_is_ready(dev)) {
-        /* Send AOP subsystem load_state votes required for DSPs (ADSP/CDSP/SLPI) on SM8250. */
-        static const struct {
-            const char* name;
-            BOOLEAN on;
-        } votes[] = {
-            {"adsp", TRUE},
-            {"cdsp", TRUE},
-            {"slpi", TRUE},
-            {"spss", FALSE},
-        };
-        for (ULONG i = 0u; i < RTL_NUMBER_OF(votes); ++i) {
-            NTSTATUS qst = qmp_win_send_load_state(dev, votes[i].name, votes[i].on);
-            if (NT_SUCCESS(qst)) {
-                TraceEvents(TRACE_LEVEL_INFORMATION, TRACE_RESOURCE,
-                            "qmp: load_state subsys=%s val=%s ok", votes[i].name,
-                            votes[i].on ? "on" : "off");
-            } else {
-                TraceEvents(TRACE_LEVEL_WARNING, TRACE_RESOURCE,
-                            "qmp: load_state subsys=%s val=%s status=%08X", votes[i].name,
-                            votes[i].on ? "on" : "off", qst);
-                if (qst == STATUS_IO_TIMEOUT || qst == STATUS_DEVICE_NOT_READY)
-                    break;
-            }
-        }
-    }
-}
-#endif
 
 static int win_io_bus_has_vote(void* ctx, const char* path, const char* master, const char* slave)
 {
@@ -3124,22 +2613,13 @@ static int native_domain_owns(void* ctx, const char* domain, uint64_t epoch)
 {
     owners_t* o = ctx;
     molokai_gdsc_location_t location;
-    const mmio_window_t* window = NULL;
+    const mmio_window_t* window;
     if (!o || !o->clocks_live || !native_arc_owns(o, epoch) ||
         !molokai_gdsc_location(domain, &location))
         return 0;
-    if (location.controller_physical == GCC_WINDOW_PHYS)
-        window = &o->mmio.gcc;
-    else if (location.controller_physical == DISP_CC_PHYS) {
-        if (o->display.quarantined)
-            return 0;
-        window = &o->mmio.dispcc;
-    } else if (location.controller_physical == GPU_CC_PHYS)
-        window = &o->mmio.gpucc;
-    else if (location.controller_physical == VIDEO_CC_PHYS)
-        window = &o->mmio.videocc;
-    else
+    if (location.controller_physical == DISP_CC_PHYS && o->display.quarantined)
         return 0;
+    window = location.controller_physical == GCC_WINDOW_PHYS ? &o->mmio.gcc : &o->mmio.dispcc;
     return window->base && window->physical == location.controller_physical &&
            window->bytes == location.controller_bytes;
 }
@@ -3155,19 +2635,11 @@ static int native_domain_epoch(void* ctx, uint64_t* epoch)
 
 static void native_domains_bind(owners_t* o)
 {
-#if defined(PEP_TARGET_8250)
-    static const domain_rail_spec_t display = {"mdss_core_gdsc",
-                                               "display_gdsc",
-                                               {"mmcx.lvl", "mx.lvl"},
-                                               {0x30u, 0x30u},
-                                               RAIL_VDD_MM | RAIL_VDD_MX};
-#else
     static const domain_rail_spec_t display = {"disp_cc_mdss_core_gdsc",
                                                "display_gdsc",
                                                {"mmcx.lvl", "mx.lvl"},
                                                {0x30u, 0x30u},
                                                RAIL_VDD_MM | RAIL_VDD_MX};
-#endif
     static const domain_rail_spec_t pcie[] = {
 #if defined(PEP_TARGET_8250)
         {"pcie_0_gdsc", "pcie_core", {"cx.lvl", "mx.lvl"},
@@ -3179,17 +2651,6 @@ static void native_domains_bind(owners_t* o)
          {0x40u, 0x40u}, RAIL_VDD_CX | RAIL_VDD_MX},
 #endif
     };
-#if defined(PEP_TARGET_8250)
-    static const domain_rail_spec_t extra[] = {
-        {"cx_gdsc", "gpu_cx", {"cx.lvl", "mx.lvl"}, {0x40u, 0x40u}, RAIL_VDD_CX | RAIL_VDD_MX},
-        {"mvsc_gdsc", "vid_mvsc", {"mmcx.lvl", "mx.lvl"},
-         {0x30u, 0x30u}, RAIL_VDD_MM | RAIL_VDD_MX},
-        {"mvs0_gdsc", "vid_mvs0", {"mmcx.lvl", "mx.lvl"},
-         {0x30u, 0x30u}, RAIL_VDD_MM | RAIL_VDD_MX},
-        {"mvs1_gdsc", "vid_mvs1", {"mmcx.lvl", "mx.lvl"},
-         {0x30u, 0x30u}, RAIL_VDD_MM | RAIL_VDD_MX},
-    };
-#endif
     domain_rail_io_t io = {0};
     fs_gdsc_rail_provider_t rails = {0};
     molokai_gdsc_location_t location;
@@ -3224,7 +2685,6 @@ static void native_domains_bind(owners_t* o)
     }
     o->display_domain.notify_ctx = o;
     o->display_domain.notify = o->domain_notification ? native_domain_notify : NULL;
-    fs_gdsc_set_keep_on(&o->display_domain, o->gpu_display_keep_on ? 1u : 0u);
     if (!fs_votes_bind(&o->display_domain_votes, &o->display_domain))
         TraceEvents(TRACE_LEVEL_WARNING, TRACE_RESOURCE,
                     "footswitch: domain=%s client owner unavailable", display.domain);
@@ -3259,89 +2719,17 @@ done:
         }
         driver->notify_ctx = o;
         driver->notify = o->domain_notification ? native_domain_notify : NULL;
-#if defined(PEP_TARGET_8250)
-        if (strcmp(pcie[i].domain, "pcie_0_gdsc") == 0)
-            fs_gdsc_set_keep_on(driver, o->pcie_keep_on ? 1u : 0u);
-#endif
         if (!fs_votes_bind(votes, driver))
             TraceEvents(TRACE_LEVEL_WARNING, TRACE_RESOURCE,
                         "footswitch: domain=%s client owner unavailable", pcie[i].domain);
     }
-#if defined(PEP_TARGET_8250)
-    for (ULONG i = 0u; i < RTL_NUMBER_OF(extra); ++i) {
-        fs_gdsc_driver_t* driver = &o->extra_domains[i].driver;
-        domain_rails_t* supply = &o->extra_domains[i].rails;
-        fs_votes_t* votes = &o->extra_domains[i].votes;
-        const gcc_io_t* dom_io;
-        RtlZeroMemory(&rails, sizeof(rails));
-        if (votes->bound || driver->bound ||
-            !native_domain_owns(o, extra[i].domain, o->os_rsc_lease.owner_epoch) ||
-            !molokai_gdsc_location(extra[i].domain, &location))
-            continue;
-        dom_io = location.controller_physical == GPU_CC_PHYS ? &o->gpucc_io : &o->videocc_io;
-        if (!domain_rails_bind(supply, &extra[i], &io, o->os_rsc_lease.owner_epoch) ||
-            !domain_rails_provider(supply, &rails) ||
-            !fs_gdsc_init_window_with_rails(driver, dom_io, extra[i].domain,
-                                            location.native_clock_id,
-                                            location.controller_physical,
-                                            location.controller_bytes, o, native_domain_owns,
-                                            o->os_rsc_lease.owner_epoch, &rails)) {
-            TraceEvents(TRACE_LEVEL_WARNING, TRACE_RESOURCE,
-                        "footswitch: domain=%s provider unavailable", extra[i].domain);
-            continue;
-        }
-        driver->notify_ctx = o;
-        driver->notify = o->domain_notification ? native_domain_notify : NULL;
-        if (!fs_votes_bind(votes, driver))
-            TraceEvents(TRACE_LEVEL_WARNING, TRACE_RESOURCE,
-                        "footswitch: domain=%s client owner unavailable", extra[i].domain);
-    }
-    {
-        static const domain_rail_spec_t usb_prim = {"usb30_prim_gdsc",
-                                                    "usb30_prim",
-                                                    {"cx.lvl", "mx.lvl"},
-                                                    {0x40u, 0x40u},
-                                                    RAIL_VDD_CX | RAIL_VDD_MX};
-        fs_gdsc_driver_t* driver = &o->usb_domain.driver;
-        domain_rails_t* supply = &o->usb_domain.rails;
-        fs_votes_t* votes = &o->usb_domain.votes;
-        RtlZeroMemory(&rails, sizeof(rails));
-        if (!votes->bound && !driver->bound &&
-            native_domain_owns(o, usb_prim.domain, o->os_rsc_lease.owner_epoch) &&
-            molokai_gdsc_location(usb_prim.domain, &location)) {
-            if (!domain_rails_bind(supply, &usb_prim, &io, o->os_rsc_lease.owner_epoch) ||
-                !domain_rails_provider(supply, &rails) ||
-                !fs_gdsc_init_window_with_rails(driver, &o->gcc_io, usb_prim.domain,
-                                                location.native_clock_id,
-                                                location.controller_physical,
-                                                location.controller_bytes, o, native_domain_owns,
-                                                o->os_rsc_lease.owner_epoch, &rails)) {
-                TraceEvents(TRACE_LEVEL_WARNING, TRACE_RESOURCE,
-                            "footswitch: domain=%s provider unavailable", usb_prim.domain);
-            } else {
-                driver->notify_ctx = o;
-                driver->notify = o->domain_notification ? native_domain_notify : NULL;
-                fs_gdsc_set_keep_on(driver, o->usb_typec_keep_on ? 1u : 0u);
-                if (!fs_votes_bind(votes, driver))
-                    TraceEvents(TRACE_LEVEL_WARNING, TRACE_RESOURCE,
-                                "footswitch: domain=%s client owner unavailable", usb_prim.domain);
-            }
-        }
-    }
-#endif
     owners_unlock(o);
 }
 
 static fs_votes_t* native_domain_votes(owners_t* o, const char* name)
 {
-    fs_votes_t* domains[] = {
-        &o->ufs_domain_votes,      &o->display_domain_votes,  &o->pcie_domains[0].votes,
-        &o->pcie_domains[1].votes, &o->extra_domains[0].votes, &o->extra_domains[1].votes,
-        &o->extra_domains[2].votes, &o->extra_domains[3].votes,
-#if defined(PEP_TARGET_8250)
-        &o->usb_domain.votes,
-#endif
-    };
+    fs_votes_t* domains[] = {&o->ufs_domain_votes, &o->display_domain_votes,
+                             &o->pcie_domains[0].votes, &o->pcie_domains[1].votes};
     ULONG i;
     for (i = 0u; i < RTL_NUMBER_OF(domains); ++i)
         if (domains[i]->bound && !domains[i]->quarantined &&
@@ -3349,17 +2737,6 @@ static fs_votes_t* native_domain_votes(owners_t* o, const char* name)
             return domains[i];
     return NULL;
 }
-
-#if defined(PEP_TARGET_8250)
-static int wa_gemnoc_live(owners_t* o, const char* name)
-{
-    uint32_t a = 0u, b = 0u;
-    return o && name && !strcmp(name, "cx_gdsc_wa_gemnoc") &&
-           native_domain_owns(o, "cx_gdsc", o->os_rsc_lease.owner_epoch) &&
-           gpucc_read(o, GPU_CX_GDSCR_OFFSET, &a) && gpucc_read(o, GPU_CX_GDSCR_OFFSET, &b) &&
-           a != UINT32_MAX && b != UINT32_MAX;
-}
-#endif
 
 static int win_io_domain_known(void* ctx, const char* name, uint32_t action, uint32_t notify)
 {
@@ -3370,13 +2747,6 @@ static int win_io_domain_known(void* ctx, const char* name, uint32_t action, uin
     if (!o || !name || action < 1u || action > 4u || notify > 1u ||
         !owners_lock_live(o, LIVE_CLOCK | LIVE_RPMH))
         return 0;
-#if defined(PEP_TARGET_8250)
-    if (wa_gemnoc_live(o, name)) {
-        ok = action <= 2u && (!notify || o->domain_notification);
-        owners_unlock(o);
-        return ok;
-    }
-#endif
     votes = native_domain_votes(o, name);
     ok = votes && (!notify || o->domain_notification) &&
          fs_gdsc_read(votes->driver, action > 2u, &physical);
@@ -3391,23 +2761,6 @@ static int win_io_domain_apply(void* ctx, const char* path, const power_action_t
     int ok;
     if (!o || !a || a->kind != POWER_FOOTSWITCH || !owners_lock_live(o, LIVE_CLOCK | LIVE_RPMH))
         return 0;
-#if defined(PEP_TARGET_8250)
-    if (wa_gemnoc_live(o, a->u.footswitch.name)) {
-        if (!path || !*path || strlen(path) >= sizeof(o->wa_gemnoc.path) ||
-            a->u.footswitch.action < 1u || a->u.footswitch.action > 2u ||
-            a->u.footswitch.notify > 1u) {
-            owners_unlock(o);
-            return 0;
-        }
-        RtlStringCbCopyA(o->wa_gemnoc.path, sizeof(o->wa_gemnoc.path), path);
-        o->wa_gemnoc.action = a->u.footswitch.action;
-        o->wa_gemnoc.notify = a->u.footswitch.notify;
-        o->wa_gemnoc.active = 1u;
-        o->wa_gemnoc.state = (uint8_t)a->u.footswitch.action;
-        owners_unlock(o);
-        return 1;
-    }
-#endif
     votes = native_domain_votes(o, a->u.footswitch.name);
     ok = votes && fs_votes_apply(votes, path, a->u.footswitch.action, a->u.footswitch.notify);
     owners_unlock(o);
@@ -3422,17 +2775,6 @@ static int win_io_domain_read(void* ctx, const char* name, uint32_t family, uint
     int ok;
     if (!o || !name || !value || !owners_lock_live(o, LIVE_CLOCK | LIVE_RPMH))
         return 0;
-#if defined(PEP_TARGET_8250)
-    if (wa_gemnoc_live(o, name)) {
-        if (family != 0u) {
-            owners_unlock(o);
-            return 0;
-        }
-        *value = o->wa_gemnoc.state ? (uint64_t)o->wa_gemnoc.state : FS_DISABLE;
-        owners_unlock(o);
-        return 1;
-    }
-#endif
     votes = native_domain_votes(o, name);
     ok = votes && fs_gdsc_read(votes->driver, family, &actual);
     if (ok)
@@ -3449,23 +2791,6 @@ static int win_io_domain_client(void* ctx, const char* path, const char* name, u
     int ok;
     if (!o || !name || !owners_lock_live(o, LIVE_CLOCK | LIVE_RPMH))
         return 0;
-#if defined(PEP_TARGET_8250)
-    if (wa_gemnoc_live(o, name)) {
-        if (!path || !action || !notify || family != 0u) {
-            owners_unlock(o);
-            return 0;
-        }
-        if (o->wa_gemnoc.active && !strcmp(o->wa_gemnoc.path, path)) {
-            *action = o->wa_gemnoc.action;
-            *notify = o->wa_gemnoc.notify;
-        } else {
-            *action = 0u;
-            *notify = 0u;
-        }
-        owners_unlock(o);
-        return 1;
-    }
-#endif
     votes = native_domain_votes(o, name);
     ok = votes && fs_votes_client(votes, path, family, action, notify);
     owners_unlock(o);
@@ -3479,22 +2804,6 @@ static int win_io_domain_withdraw(void* ctx, const char* path, const char* name,
     int ok;
     if (!o || !name || !owners_lock_live(o, LIVE_CLOCK | LIVE_RPMH))
         return 0;
-#if defined(PEP_TARGET_8250)
-    if (wa_gemnoc_live(o, name)) {
-        if (!path || family != 0u) {
-            owners_unlock(o);
-            return 0;
-        }
-        if (o->wa_gemnoc.active && !strcmp(o->wa_gemnoc.path, path)) {
-            o->wa_gemnoc.active = 0u;
-            o->wa_gemnoc.action = 0u;
-            o->wa_gemnoc.notify = 0u;
-            o->wa_gemnoc.state = FS_DISABLE;
-        }
-        owners_unlock(o);
-        return 1;
-    }
-#endif
     votes = native_domain_votes(o, name);
     ok = votes && fs_votes_withdraw(votes, path, family);
     owners_unlock(o);
@@ -3518,34 +2827,6 @@ static int native_domains_retained(const owners_t* o)
             if (votes->clients[j].used)
                 return 1;
     }
-    for (i = 0u; i < RTL_NUMBER_OF(o->extra_domains); ++i) {
-        const fs_gdsc_driver_t* driver = &o->extra_domains[i].driver;
-        const fs_votes_t* votes = &o->extra_domains[i].votes;
-        const domain_rails_t* rails = &o->extra_domains[i].rails;
-        if (driver->quarantined || driver->npa.quarantined || votes->quarantined ||
-            rails->held || rails->quarantined || votes->restore[0].bound ||
-            votes->restore[1].bound)
-            return 1;
-        for (ULONG j = 0u; j < FS_VOTE_CLIENTS; ++j)
-            if (votes->clients[j].used)
-                return 1;
-    }
-#if defined(PEP_TARGET_8250)
-    {
-        const fs_gdsc_driver_t* driver = &o->usb_domain.driver;
-        const fs_votes_t* votes = &o->usb_domain.votes;
-        const domain_rails_t* rails = &o->usb_domain.rails;
-        if (driver->quarantined || driver->npa.quarantined || votes->quarantined ||
-            rails->held || rails->quarantined || votes->restore[0].bound ||
-            votes->restore[1].bound)
-            return 1;
-        for (ULONG j = 0u; j < FS_VOTE_CLIENTS; ++j)
-            if (votes->clients[j].used)
-                return 1;
-    }
-#endif
-    if (o->wa_gemnoc.active)
-        return 1;
     if (o->display.quarantined || o->display_rails.held || o->display_rails.quarantined ||
         o->display_domain.quarantined || o->display_domain.npa.quarantined ||
         o->display_domain_votes.quarantined)
@@ -5123,16 +4404,6 @@ static owners_t* owners_create(VOID)
     o->tcsr_io = o->gcc_io;
     o->tcsr_io.read32 = tcsr_read;
     o->tcsr_io.write32 = tcsr_write;
-    o->videocc_io = o->gcc_io;
-    o->videocc_io.read32 = videocc_read;
-    o->videocc_io.write32 = videocc_write;
-    o->gpu_display_keep_on = (registry_query_u_long(L"GpuDisplayKeepOn", 1u) != 0u);
-    o->pcie_keep_on = (registry_query_u_long(L"PcieKeepOn", 1u) != 0u);
-    o->usb_typec_keep_on = (registry_query_u_long(L"UsbTypecKeepOn", 1u) != 0u);
-    o->audio_keep_on = (registry_query_u_long(L"AudioKeepOn", 1u) != 0u);
-    o->tert_tdm_pin_init = (registry_query_u_long(L"TertTdmPinInit", 1u) != 0u);
-    o->enable_qmp_load_state = (registry_query_u_long(L"EnableQmpLoadState", 0u) != 0u);
-    o->wcn_vote_ldo16a = (registry_query_u_long(L"WcnVoteLdo16a", 1u) != 0u);
     o->display.clocks = o->gcc_io;
     o->display.clocks.read32 = dispcc_read32;
     o->display.clocks.write32 = dispcc_write32;
@@ -5224,8 +4495,7 @@ static VOID trace_report(const win_backend_t* core)
 {
     static const char* const kinds[POWER_KIND_COUNT] = {
         "?",     "CLOCK",         "BUSARB",     "TLMMGPIO",   "PMICGPIO", "PMICVREGVOTE",
-        "DELAY", "PSTATE_ADJUST", "FOOTSWITCH", "NPARESOURCE", "PMICWLED", "PSTATE_SAVE",
-        "PSTATE_RESTORE"};
+        "DELAY", "PSTATE_ADJUST", "FOOTSWITCH", "NPARESOURCE"};
     win_backend_report_t r;
     int k;
     win_backend_report(core, &r);
@@ -5272,11 +4542,7 @@ static VOID hw_backend_win_detach_locked(_In_ WDFDEVICE dev);
 
 /* ---- 8250 bring-up: trace every applied hardware action (UFS hang investigation) ---- */
 /* live mirror to the kernel debugger: survives hangs that lose the WPP ring (SPI4 investigation) */
-#define KDACT(fmt, ...)                                                                        \
-    (g_verbose_trace                                                                           \
-         ? (void)DbgPrintEx(DPFLTR_IHVDRIVER_ID, DPFLTR_INFO_LEVEL, "qcpep: " fmt "\n",        \
-                            __VA_ARGS__)                                                       \
-         : (void)0)
+#define KDACT(fmt, ...) DbgPrintEx(DPFLTR_IHVDRIVER_ID, DPFLTR_INFO_LEVEL, "qcpep: " fmt "\n", __VA_ARGS__)
 static int traced_bus_vote(void* ctx, const char* path, const power_action_t* a)
 {
     int ok;
@@ -5372,8 +4638,6 @@ static NTSTATUS hw_backend_win_attach_locked(_In_ WDFDEVICE dev)
     ctx = get_dev_ctx(dev);
     if (!ctx || ctx->is_control_dev)
         return STATUS_INVALID_PARAMETER;
-
-    g_verbose_trace = (registry_query_u_long(L"VerboseTrace", 0u) != 0u);
 
     attach_fence = win_owner_attach_fence(dev);
     if (!NT_SUCCESS(attach_fence))
@@ -5486,8 +4750,6 @@ static NTSTATUS hw_backend_win_attach_locked(_In_ WDFDEVICE dev)
 
     io.self_test_pmic_number = 5u;
     io.self_test_gpio = 5u;
-    io.gpu_display_keep_on = (uint8_t)(owners ? (owners->gpu_display_keep_on ? 1u : 0u)
-                                              : (registry_query_u_long(L"GpuDisplayKeepOn", 1u) != 0u));
 
     epoch =
         ((uint64_t)0x99u << 56) | (uint64_t)(ULONG)InterlockedIncrement(&g_win_backend_generation);
@@ -6550,85 +5812,6 @@ NTSTATUS hw_backend_win_d0_revalidate(_In_ WDFDEVICE dev)
         else
             TraceEvents(TRACE_LEVEL_WARNING, TRACE_RESOURCE,
                         "pmic: GPIO provider unavailable after D0");
-#if defined(PEP_TARGET_8250)
-        /* DIAG: live RPMh state of the QCA6390 supply & PCIe0 PHY rails (raw value from rail_pack_state).
-         * Tests whether L16A (vddasd) and L5A/L9A (PCIe0 PHY) are on before any PEP vote is added. */
-        {
-            static const char* const wcn_rails[] = {
-                "PPP_RESOURCE_ID_LDO16_A", "PPP_RESOURCE_ID_LDO5_A", "PPP_RESOURCE_ID_LDO9_A",
-                "PPP_RESOURCE_ID_SMPS4_A", "PPP_RESOURCE_ID_SMPS5_A",
-                "PPP_RESOURCE_ID_SMPS6_A", "PPP_RESOURCE_ID_SMPS8_C",
-            };
-            unsigned wi;
-            for (wi = 0; wi < sizeof(wcn_rails) / sizeof(wcn_rails[0]); ++wi) {
-                uint64_t wst = 0;
-                int wok = win_io_rail_readback(&inst->io, wcn_rails[wi], &wst);
-                TraceEvents(TRACE_LEVEL_INFORMATION, TRACE_RESOURCE,
-                            "diag: wcn rail %s ok=%d raw=%llX", wcn_rails[wi], wok, wst);
-            }
-        }
-        if (o->wcn_vote_ldo16a) {
-            /* QCA6390 vddasd (sm8250-xiaomi-pipa.dts vreg_l16a_3p0): 3024000 uV HPM active vote */
-            static const uint32_t ldo16a_fields[5] = {RAIL_TYPE_LDO, 3024000u, 1u, 4u, 0u};
-            int wok = win_io_rail_vote(&inst->io, "\\_SB.PEP0.WCN", "PPP_RESOURCE_ID_LDO16_A",
-                                       ldo16a_fields);
-            o->wcn_ldo16a_voted = wok ? TRUE : FALSE;
-            if (wok) {
-                TraceEvents(TRACE_LEVEL_INFORMATION, TRACE_RESOURCE,
-                            "wcn: rail PPP_RESOURCE_ID_LDO16_A vote (3024000uV) ok=%d", wok);
-            } else {
-                TraceEvents(TRACE_LEVEL_WARNING, TRACE_RESOURCE,
-                            "wcn: rail PPP_RESOURCE_ID_LDO16_A vote (3024000uV) ok=%d", wok);
-            }
-        }
-        if (o->pcie_keep_on) {
-            /* PCIe0 QMP PHY supplies (sm8250-xiaomi-pipa.dts vreg_l5a_0p88 / vreg_l9a_1p2):
-             * 880000 uV and 1200000 uV HPM active votes so RPMh cannot drop PHY rails after
-             * boot proxy-consumer release while PCI0 is detached from PEP (--pcie-nopep). */
-            static const uint32_t ldo5a_fields[5] = {RAIL_TYPE_LDO, 880000u, 1u, 4u, 0u};
-            static const uint32_t ldo9a_fields[5] = {RAIL_TYPE_LDO, 1200000u, 1u, 4u, 0u};
-            int pok5 = win_io_rail_vote(&inst->io, "\\_SB.PEP0.PCIE", "PPP_RESOURCE_ID_LDO5_A",
-                                        ldo5a_fields);
-            int pok9 = win_io_rail_vote(&inst->io, "\\_SB.PEP0.PCIE", "PPP_RESOURCE_ID_LDO9_A",
-                                        ldo9a_fields);
-            o->pcie_ldo5a_voted = pok5 ? TRUE : FALSE;
-            o->pcie_ldo9a_voted = pok9 ? TRUE : FALSE;
-            if (pok5) {
-                TraceEvents(TRACE_LEVEL_INFORMATION, TRACE_RESOURCE,
-                            "pcie: rail PPP_RESOURCE_ID_LDO5_A vote (880000uV) ok=%d", pok5);
-            } else {
-                TraceEvents(TRACE_LEVEL_WARNING, TRACE_RESOURCE,
-                            "pcie: rail PPP_RESOURCE_ID_LDO5_A vote (880000uV) ok=%d", pok5);
-            }
-            if (pok9) {
-                TraceEvents(TRACE_LEVEL_INFORMATION, TRACE_RESOURCE,
-                            "pcie: rail PPP_RESOURCE_ID_LDO9_A vote (1200000uV) ok=%d", pok9);
-            } else {
-                TraceEvents(TRACE_LEVEL_WARNING, TRACE_RESOURCE,
-                            "pcie: rail PPP_RESOURCE_ID_LDO9_A vote (1200000uV) ok=%d", pok9);
-            }
-        }
-        if (o->usb_typec_keep_on) {
-            /* pm8150b_typec PD PHY / USB30_PRIM LDO2_A: 3100000 uV (3.1V) HPM active vote */
-            static const uint32_t ldo2a_fields[5] = {RAIL_TYPE_LDO, 3100000u, 1u, 4u, 0u};
-            int uok = win_io_rail_vote(&inst->io, "\\_SB.PEP0.USB", "PPP_RESOURCE_ID_LDO2_A",
-                                       ldo2a_fields);
-            o->usb_ldo2a_voted = uok ? TRUE : FALSE;
-            if (uok) {
-                TraceEvents(TRACE_LEVEL_INFORMATION, TRACE_RESOURCE,
-                            "usb: rail PPP_RESOURCE_ID_LDO2_A vote (3100000uV) ok=%d", uok);
-            } else {
-                TraceEvents(TRACE_LEVEL_WARNING, TRACE_RESOURCE,
-                            "usb: rail PPP_RESOURCE_ID_LDO2_A vote (3100000uV) ok=%d", uok);
-            }
-        }
-        if (o->audio_keep_on)
-            audio_apply_keep_on(&inst->io, o);
-        if (o->tert_tdm_pin_init)
-            audio_init_tert_tdm_pins(&inst->io);
-        if (o->enable_qmp_load_state)
-            qmp_probe_aop_msgram(dev);
-#endif
         trace_report(&inst->core);
         result = STATUS_SUCCESS;
         TraceEvents(TRACE_LEVEL_INFORMATION, TRACE_RESOURCE,
@@ -6827,65 +6010,40 @@ NTSTATUS hw_backend_win_d0_quiesce(_In_ WDFDEVICE dev)
                 status = STATUS_DEVICE_BUSY;
                 TraceEvents(TRACE_LEVEL_WARNING, TRACE_RESOURCE,
                             "arc: shutdown clients active owner=retained");
+            } else if (!owners_lock(o)) {
+                status = STATUS_DEVICE_BUSY;
+                TraceEvents(TRACE_LEVEL_WARNING, TRACE_RPMH,
+                            "rpmh: shutdown owner lock unavailable mappings=retained");
             } else {
-#if defined(PEP_TARGET_8250)
-                if (o->wcn_ldo16a_voted) {
-                    (void)win_io_rail_withdraw(&inst->io, "\\_SB.PEP0.WCN",
-                                               "PPP_RESOURCE_ID_LDO16_A");
-                    o->wcn_ldo16a_voted = FALSE;
-                }
-                if (o->usb_ldo2a_voted) {
-                    (void)win_io_rail_withdraw(&inst->io, "\\_SB.PEP0.USB",
-                                               "PPP_RESOURCE_ID_LDO2_A");
-                    o->usb_ldo2a_voted = FALSE;
-                }
-                if (o->pcie_ldo5a_voted) {
-                    (void)win_io_rail_withdraw(&inst->io, "\\_SB.PEP0.PCIE",
-                                               "PPP_RESOURCE_ID_LDO5_A");
-                    o->pcie_ldo5a_voted = FALSE;
-                }
-                if (o->pcie_ldo9a_voted) {
-                    (void)win_io_rail_withdraw(&inst->io, "\\_SB.PEP0.PCIE",
-                                               "PPP_RESOURCE_ID_LDO9_A");
-                    o->pcie_ldo9a_voted = FALSE;
-                }
-                audio_withdraw_keep_on(&inst->io, o);
-#endif
-                if (!owners_lock(o)) {
+                if (ufs_native_retains_graph(&o->ufs_native) || o->ufs_scalar_required ||
+                    o->ufs_scalar_catalog || o->ufs_scalar_owner || o->ufs_group_bridge ||
+                    o->ufs_group_votes[0] || o->ufs_group_votes[1] || o->ufs_ice_config.saved ||
+                    o->ufs_rail_owner.held || o->ufs_owner_uncertain ||
+                    native_domains_retained(o)) {
+                    g_quarantined_rsc_owner = o;
+                    status = STATUS_DEVICE_BUSY;
+                    TraceEvents(TRACE_LEVEL_WARNING, TRACE_RESOURCE,
+                                "fs: quiesce blocked epoch=%llX client=retained",
+                                (unsigned long long)o->os_rsc_lease.owner_epoch);
+                } else if (!rpmh_sleep_restore(&o->sleep)) {
+                    if (o->sleep.faulted)
+                        g_quarantined_rsc_owner = o;
                     status = STATUS_DEVICE_BUSY;
                     TraceEvents(TRACE_LEVEL_WARNING, TRACE_RPMH,
-                                "rpmh: shutdown owner lock unavailable mappings=retained");
+                                "rpmh: sleep/wake restore failed result=%u owner=retained",
+                                (unsigned)o->sleep.last_result);
+                } else if (!native_pre_disable_amcs_idle(o, dev, inst->core.owner_epoch)) {
+                    status = STATUS_DEVICE_BUSY;
+                    TraceEvents(TRACE_LEVEL_WARNING, TRACE_RPMH,
+                                "rpmh: shutdown completion pending IRQ-disable=rejected");
                 } else {
-                    if (ufs_native_retains_graph(&o->ufs_native) || o->ufs_scalar_required ||
-                        o->ufs_scalar_catalog || o->ufs_scalar_owner || o->ufs_group_bridge ||
-                        o->ufs_group_votes[0] || o->ufs_group_votes[1] || o->ufs_ice_config.saved ||
-                        o->ufs_rail_owner.held || o->ufs_owner_uncertain ||
-                        native_domains_retained(o)) {
-                        g_quarantined_rsc_owner = o;
-                        status = STATUS_DEVICE_BUSY;
-                        TraceEvents(TRACE_LEVEL_WARNING, TRACE_RESOURCE,
-                                    "fs: quiesce blocked epoch=%llX client=retained",
-                                    (unsigned long long)o->os_rsc_lease.owner_epoch);
-                    } else if (!rpmh_sleep_restore(&o->sleep)) {
-                        if (o->sleep.faulted)
-                            g_quarantined_rsc_owner = o;
-                        status = STATUS_DEVICE_BUSY;
-                        TraceEvents(TRACE_LEVEL_WARNING, TRACE_RPMH,
-                                    "rpmh: sleep/wake restore failed result=%u owner=retained",
-                                    (unsigned)o->sleep.last_result);
-                    } else if (!native_pre_disable_amcs_idle(o, dev, inst->core.owner_epoch)) {
-                        status = STATUS_DEVICE_BUSY;
-                        TraceEvents(TRACE_LEVEL_WARNING, TRACE_RPMH,
-                                    "rpmh: shutdown completion pending IRQ-disable=rejected");
-                    } else {
-                        o->rpmh_live = FALSE;
-                        o->clocks_live = FALSE;
-                        o->tlmm_live = FALSE;
-                        o->probe = 0u;
-                        InterlockedExchange(&inst->io.pmic_gpio_provider_live, 0);
-                    }
-                    owners_unlock(o);
+                    o->rpmh_live = FALSE;
+                    o->clocks_live = FALSE;
+                    o->tlmm_live = FALSE;
+                    o->probe = 0u;
+                    InterlockedExchange(&inst->io.pmic_gpio_provider_live, 0);
                 }
+                owners_unlock(o);
             }
         }
     }

@@ -66,14 +66,6 @@ void qmp_init(qmp_t* qmp, const qmp_io_t* io, void* context, uint32_t window)
     qmp->faulted = 0;
 }
 
-void qmp_reset(qmp_t* qmp)
-{
-    if (!qmp)
-        return;
-    qmp->opened = 0;
-    qmp->faulted = 0;
-}
-
 void qmp_close(qmp_t* qmp)
 {
     if (!qmp || !qmp->opened)
@@ -97,8 +89,6 @@ static enum qmp_result open_channel(qmp_t* qmp)
 
     if (!valid_desc(qmp))
         return QMP_NOT_READY;
-    if (read_reg(qmp, REMOTE_LINK) != STATE_UP)
-        return QMP_NOT_READY;
 
     offset = read_reg(qmp, LOCAL_OFFSET);
     capacity = read_reg(qmp, LOCAL_SIZE);
@@ -110,16 +100,6 @@ static enum qmp_result open_channel(qmp_t* qmp)
 
     qmp->offset = offset;
     qmp->capacity = capacity;
-
-    /* Adopt an already-established channel (e.g. left open by UEFI/ABL or prior epoch)
-     * without re-driving the link state machine. */
-    if (read_reg(qmp, LOCAL_LINK) == STATE_UP && read_reg(qmp, LOCAL_LINK_ACK) == STATE_UP &&
-        read_reg(qmp, LOCAL_CHANNEL) == STATE_UP && read_reg(qmp, LOCAL_CHANNEL_ACK) == STATE_UP &&
-        read_reg(qmp, REMOTE_CHANNEL) == STATE_UP) {
-        qmp->opened = 1;
-        return QMP_OK;
-    }
-
     write_reg(qmp, REMOTE_LINK_ACK, read_reg(qmp, REMOTE_LINK));
     write_reg(qmp, LOCAL_LINK, STATE_UP);
     result = kick(qmp);
@@ -155,18 +135,12 @@ fail:
 enum qmp_result qmp_send(qmp_t* qmp, const char* message, uint32_t length)
 {
     enum qmp_result result;
-    uint32_t packet_len;
 
-    if (!qmp || !message || !length || length > QMP_MAX_PACKET_SIZE || !qmp->io.read ||
+    if (!qmp || !message || !length || length > QMP_PACKET_SIZE || !qmp->io.read ||
         !qmp->io.write || !qmp->io.kick || !qmp->io.time_ms || !qmp->io.delay)
         return QMP_INVALID;
-    if (qmp->faulted) {
-        /* Allow clean recovery once AOP drains the mailbox; never clobber an in-flight packet. */
-        if (!valid_desc(qmp) || !qmp->offset || read_reg(qmp, qmp->offset) != 0)
-            return QMP_NOT_READY;
-        qmp->faulted = 0;
-        qmp->opened = 0;
-    }
+    if (qmp->faulted)
+        return QMP_NOT_READY;
     if (!qmp->opened) {
         result = open_channel(qmp);
         if (result != QMP_OK)
@@ -182,19 +156,15 @@ enum qmp_result qmp_send(qmp_t* qmp, const char* message, uint32_t length)
     if (read_reg(qmp, qmp->offset) != 0)
         return QMP_BUSY;
 
-    packet_len = (length <= QMP_PACKET_SIZE) ? QMP_PACKET_SIZE : ((length + 3u) & ~3u);
-    if (packet_len + 4u > qmp->capacity)
-        return QMP_INVALID;
-
     /* message RAM supports 32-bit accesses only. */
-    for (uint32_t i = 0; i < packet_len; i += 4) {
+    for (uint32_t i = 0; i < QMP_PACKET_SIZE; i += 4) {
         uint32_t value = 0;
 
         for (uint32_t j = 0; j < 4 && i + j < length; ++j)
             value |= (uint32_t)(uint8_t)message[i + j] << (j * 8);
         write_reg(qmp, qmp->offset + 4u + i, value);
     }
-    write_reg(qmp, qmp->offset, packet_len);
+    write_reg(qmp, qmp->offset, QMP_PACKET_SIZE);
     (void)read_reg(qmp, qmp->offset);
     result = kick(qmp);
     if (result == QMP_OK)

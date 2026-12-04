@@ -67,35 +67,22 @@ int program_idx_describe(const void* data, size_t bytes, const char* path,
     for (uint32_t comp = 0u; comp < 32u; ++comp) {
         if (!(out->comp_mask & (UINT32_C(1) << comp)))
             continue;
-        for (uint32_t f = 0u; f < 32u; ++f) {
-            uint32_t exit_cnt = 0u;
-            if (!(out->f_state_mask[comp] & (UINT32_C(1) << f)))
-                continue;
-            if (aeo_b_visit_comp_f_state_phase(data, bytes, path, comp, f, 1, NULL, NULL,
-                                               &exit_cnt) != AEO_B_OK) {
-                memset(out, 0, sizeof(*out));
-                return 0;
-            }
-            if (exit_cnt > 0u)
-                out->f_exit_mask[comp] |= UINT32_C(1) << f;
-        }
         for (uint32_t set = 0u; set < 32u; ++set) {
-            aeob_pstate_mask_t states;
-            memset(&states, 0, sizeof(states));
+            uint32_t states = 0u;
             if (!(out->p_state_set_mask[comp] & (UINT32_C(1) << set)))
                 continue;
-            for (uint32_t state = 0u; state < AEOB_MAX_PSTATES; ++state) {
+            for (uint32_t state = 0u; state < 32u; ++state) {
                 uint32_t actions = 0u;
                 aeob_status_t st = aeo_b_visit_comp_p_state(data, bytes, path, comp, set, state,
                                                             NULL, NULL, &actions);
                 if (st == AEO_B_OK)
-                    AEOB_PSTATE_SET(states, state);
+                    states |= UINT32_C(1) << state;
                 else if (st != AEO_B_NOT_FOUND) {
                     memset(out, 0, sizeof(*out));
                     return 0;
                 }
             }
-            if (!AEOB_PSTATE_ANY(states)) {
+            if (!states) {
                 memset(out, 0, sizeof(*out));
                 return 0;
             }
@@ -128,40 +115,26 @@ power_result_t program_idx_compile(const program_idx_t* idx, const void* data, s
         return power_compile_aeo_bf_state(data, bytes, idx->path, comp, state, sequence);
     }
     if (cls == PROGRAM_P_STATE) {
-        if (sequence || !pprogram || set >= 32u || state >= AEOB_MAX_PSTATES ||
+        if (sequence || !pprogram || set >= 32u || state >= 32u ||
             !(idx->p_state_set_mask[comp] & (UINT32_C(1) << set)) ||
-            !AEOB_PSTATE_TEST(idx->p_state_mask[comp][set], state))
+            !(idx->p_state_mask[comp][set] & (UINT32_C(1) << state)))
             return POWER_UNSUPPORTED;
         return power_compile_aeo_bp_state(data, bytes, idx->path, comp, set, state, pprogram);
     }
     return POWER_UNSUPPORTED;
 }
 
-power_result_t program_idx_compile_f_exit(const program_idx_t* idx, const void* data, size_t bytes,
-                                          uint32_t comp, uint32_t fstate,
-                                          power_sequence_t* sequence)
-{
-    if (!idx || !idx->valid || !data || !path_equal(idx->path, idx->path) ||
-        bytes != idx->desc_bytes || fingerprint(data, bytes) != idx->desc_fingerprint ||
-        !sequence || comp >= 32u || !(idx->comp_mask & (UINT32_C(1) << comp)) ||
-        fstate >= 32u || !(idx->f_exit_mask[comp] & (UINT32_C(1) << fstate)))
-        return POWER_UNSUPPORTED;
-    return power_compile_aeo_bf_state_phase(data, bytes, idx->path, comp, fstate, 1, sequence);
-}
-
 uint32_t program_p_state_cnt(const program_idx_t* idx, uint32_t comp, uint32_t set)
 {
-    uint32_t w, cnt = 0u;
+    uint32_t mask, cnt = 0u;
     if (!idx || !idx->valid || comp >= 32u || set >= 32u ||
         !(idx->comp_mask & (UINT32_C(1) << comp)) ||
         !(idx->p_state_set_mask[comp] & (UINT32_C(1) << set)))
         return 0u;
-    for (w = 0u; w < AEOB_PSTATE_WORDS; ++w) {
-        uint32_t mask = idx->p_state_mask[comp][set].words[w];
-        while (mask) {
-            cnt += mask & 1u;
-            mask >>= 1;
-        }
+    mask = idx->p_state_mask[comp][set];
+    while (mask) {
+        cnt += mask & 1u;
+        mask >>= 1;
     }
     return cnt;
 }
@@ -169,11 +142,12 @@ uint32_t program_p_state_cnt(const program_idx_t* idx, uint32_t comp, uint32_t s
 int program_p_state_from_ordinal(const program_idx_t* idx, uint32_t comp, uint32_t set,
                                  uint32_t ordinal, uint32_t* state)
 {
-    uint32_t i, cnt = program_p_state_cnt(idx, comp, set);
+    uint32_t mask, i, cnt = program_p_state_cnt(idx, comp, set);
     if (!state || ordinal >= cnt)
         return 0;
-    for (i = 0u; i < AEOB_MAX_PSTATES; ++i)
-        if (AEOB_PSTATE_TEST(idx->p_state_mask[comp][set], i)) {
+    mask = idx->p_state_mask[comp][set];
+    for (i = 0u; i < 32u; ++i)
+        if (mask & (UINT32_C(1) << i)) {
             if (!ordinal) {
                 *state = i;
                 return 1;
@@ -186,13 +160,14 @@ int program_p_state_from_ordinal(const program_idx_t* idx, uint32_t comp, uint32
 int program_p_state_to_ordinal(const program_idx_t* idx, uint32_t comp, uint32_t set,
                                uint32_t state, uint32_t* ordinal)
 {
-    uint32_t i, cnt = 0u;
-    if (!ordinal || state >= AEOB_MAX_PSTATES || !program_p_state_cnt(idx, comp, set))
+    uint32_t i, cnt = 0u, mask;
+    if (!ordinal || state >= 32u || !program_p_state_cnt(idx, comp, set))
         return 0;
-    if (!AEOB_PSTATE_TEST(idx->p_state_mask[comp][set], state))
+    mask = idx->p_state_mask[comp][set];
+    if (!(mask & (UINT32_C(1) << state)))
         return 0;
     for (i = 0u; i < state; ++i)
-        if (AEOB_PSTATE_TEST(idx->p_state_mask[comp][set], i))
+        if (mask & (UINT32_C(1) << i))
             ++cnt;
     *ordinal = cnt;
     return 1;

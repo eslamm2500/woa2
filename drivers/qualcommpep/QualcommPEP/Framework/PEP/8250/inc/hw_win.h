@@ -107,7 +107,6 @@ typedef struct hwio {
 
     uint32_t self_test_pmic_number;
     uint32_t self_test_gpio;
-    uint8_t gpu_display_keep_on;
 
     /* a published callback is NOT proof of a live physical res. Checked at use/report time,
      * never cached as a PrepareHardware capability. */

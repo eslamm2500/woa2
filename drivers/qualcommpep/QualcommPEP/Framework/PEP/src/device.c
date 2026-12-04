@@ -81,7 +81,8 @@ static NTSTATUS create_ioctl_queue(_In_ WDFDEVICE dev, _Out_ WDFQUEUE* queue_out
 
     WDF_IO_QUEUE_CONFIG_INIT_DEFAULT_QUEUE(&qcfg, WdfIoQueueDispatchParallel);
     qcfg.EvtIoDeviceControl = evt_io_dev_control;
-    /* qcdx sends its PEP vendor IOCTLs (0x8888xxxx) as IRP_MJ_INTERNAL_DEVICE_CONTROL. */
+    /* qcdx sends its PEP vendor IOCTLs (0x8888xxxx) as IRP_MJ_INTERNAL_DEVICE_CONTROL: route them to the same
+       handler, or WDF fails them with STATUS_INVALID_DEVICE_REQUEST (seen 2026-11-28). */
     qcfg.EvtIoInternalDeviceControl = evt_io_dev_control;
     qcfg.EvtIoStop = evt_io_stop;
 
@@ -1027,10 +1028,6 @@ NTSTATUS evt_dev_d0_entry_post_interrupts_enabled(_In_ WDFDEVICE dev,
         return STATUS_DEVICE_NOT_READY;
     }
     qmp_win_start(dev);
-#if defined(PEP_TARGET_8250)
-    if (registry_query_u_long(L"EnableQmpStandby", 0u) != 0u && qmp_win_is_ready(dev))
-        (VOID) qmp_win_send_standby_hint(dev, FALSE);
-#endif
     if (NT_SUCCESS(hw_backend_win_d0_revalidate(dev))) {
         (VOID) hw_backend_win_try_publish(dev);
         lpi_firmware_resume(dev);
@@ -1079,10 +1076,6 @@ NTSTATUS evt_dev_d0_exit(_In_ WDFDEVICE dev, _In_ WDF_POWER_DEVICE_STATE target_
         TraceEvents(TRACE_LEVEL_WARNING, TRACE_RPMH, "rpmh: D0 exit RSC=retained");
         return STATUS_DEVICE_BUSY;
     }
-#if defined(PEP_TARGET_8250)
-    if (registry_query_u_long(L"EnableQmpStandby", 0u) != 0u && qmp_win_is_ready(dev))
-        (VOID) qmp_win_send_standby_hint(dev, TRUE);
-#endif
     qmp_win_stop(dev);
     if (ctx) {
         RtlZeroMemory(&ctx->rpmh_rsc_identity, sizeof(ctx->rpmh_rsc_identity));

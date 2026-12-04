@@ -46,31 +46,18 @@ static int poll(const gcc_io_t* io, uint32_t off, uint32_t mask, uint32_t want)
 
 int dispcc_rate_group(const gcc_clock_t* clock)
 {
-#if defined(PEP_TARGET_8250)
-    /* SM8250 dispcc-sm8250.c: mdp (0x200C), rot (0x2014), mdp_lut (0x201C). */
-    return clock && clock->controller == CLOCK_CTL_DISPCC &&
-           (clock->cbcr_offset == 0x200Cu || clock->cbcr_offset == 0x2014u ||
-            clock->cbcr_offset == 0x201Cu);
-#else
     /* The MDP branches share one CESTA-controlled RCG. */
     return clock && clock->controller == CLOCK_CTL_DISPCC &&
            (clock->cbcr_offset == 0x8010u || clock->cbcr_offset == 0x8020u ||
             clock->cbcr_offset == 0x8030u || clock->cbcr_offset == 0xA004u ||
             clock->cbcr_offset == 0xA014u || clock->cbcr_offset == 0xE010u);
-#endif
 }
 
 int dispcc_probe(dispcc_t* d)
 {
 #if defined(PEP_TARGET_8250)
-    uint32_t a = 0u, b = 0u;
-    if (!d || d->quarantined || !d->clocks.read32 || !d->clocks.write32 || !d->clocks.barrier ||
-        !d->clocks.stall_microseconds)
-        return 0;
-    /* Probe disp_cc_xo_clk (0x605C) twice to confirm live DISPCC MMIO without CRM. */
-    if (!rd(&d->clocks, 0x605Cu, &a) || !rd(&d->clocks, 0x605Cu, &b))
-        return 0;
-    return ((a ^ b) & CBCR_CLK_ENABLE) == 0u;
+    (void)d;
+    return 0; /* no display CRM on SM8250 */
 #else
     uint32_t version, cfg, nodes, enabled, status;
     if (!d || d->quarantined || !rd(&d->common, 0u, &version) || !rd(&d->common, 4u, &cfg) ||
@@ -110,10 +97,6 @@ int dispcc_read(dispcc_t* d, const gcc_clock_t* clock, gcc_state_t* state)
     if (!d || d->quarantined || !clock || clock->controller != CLOCK_CTL_DISPCC ||
         gcc_readback(&d->clocks, clock, state) != GCC_OK)
         return 0;
-#if defined(PEP_TARGET_8250)
-    /* gcc_readback resolves exact per-clock SM8250 RCG rates via clock->domain_idx. */
-    return 1;
-#else
     if (!dispcc_rate_group(clock))
         return 1;
     if (!rd(&d->clocks, MDP_CMD, &state->cmd_rcgr) || !rd(&d->clocks, MDP_CFG, &state->cfg_rcgr))
@@ -123,47 +106,25 @@ int dispcc_read(dispcc_t* d, const gcc_clock_t* clock, gcc_state_t* state)
     /* A disabled root has no running rate to report. Its CRM request is snapshotted
      * separately and is not inferred from the stopped PLL configuration. */
     return !state->enabled && !state->on && (state->cmd_rcgr & CMD_RCGR_ROOT_OFF);
-#endif
 }
 
 int dispcc_verify(dispcc_t* d, const gcc_clock_t* clock, uint32_t minimum_hz)
 {
     gcc_state_t a, b;
-#if !defined(PEP_TARGET_8250)
     uint32_t vote;
-#endif
     if (!dispcc_read(d, clock, &a) || !dispcc_read(d, clock, &b) || !a.enabled || !b.enabled ||
+        (!a.on && !(a.cbcr & CBCR_CLK_HW_CTL)) || (!b.on && !(b.cbcr & CBCR_CLK_HW_CTL)) ||
         ((a.cbcr ^ b.cbcr) & (CBCR_CLK_ENABLE | CBCR_CLK_HW_CTL)))
-        return 0;
-    if (clock->kind != GCC_KIND_REQ &&
-        ((!a.on && !(a.cbcr & CBCR_CLK_HW_CTL)) || (!b.on && !(b.cbcr & CBCR_CLK_HW_CTL))))
         return 0;
     if (!minimum_hz)
         return 1;
-#if defined(PEP_TARGET_8250)
-    return dispcc_rate_group(clock) && dispcc_probe(d) &&
-           (uint64_t)a.hz + 2000u >= minimum_hz && (uint64_t)b.hz + 2000u >= minimum_hz;
-#else
     return dispcc_rate_group(clock) && dispcc_probe(d) && rd(&d->crm, VOTE_ACTIVE, &vote) &&
            (vote & 0x20000000u) && (vote & 0x3fffu) >= minimum_hz / 1000000u &&
            (uint64_t)a.hz + 2000u >= minimum_hz && (uint64_t)b.hz + 2000u >= minimum_hz;
-#endif
 }
 
 int dispcc_rate_snapshot(dispcc_t* d, uint64_t words[3])
 {
-#if defined(PEP_TARGET_8250)
-    uint32_t mdp_a = 0u, mdp_b = 0u, rot_a = 0u, rot_b = 0u;
-    if (!words || !dispcc_probe(d))
-        return 0;
-    if (!rd(&d->clocks, 0x20CCu, &mdp_a) || !rd(&d->clocks, 0x20CCu, &mdp_b) || mdp_a != mdp_b ||
-        !rd(&d->clocks, 0x20E4u, &rot_a) || !rd(&d->clocks, 0x20E4u, &rot_b) || rot_a != rot_b)
-        return 0;
-    words[0] = mdp_a;
-    words[1] = rot_a;
-    words[2] = 0u;
-    return 1;
-#else
     static const uint32_t offsets[] = {VOTE_ACTIVE, VOTE_SLEEP, VOTE_WAKE};
     uint32_t i, a, b, irq;
     if (!words || !dispcc_probe(d) || !rd(&d->crm, VOTE_IRQ_STATUS, &irq) || (irq & 1u))
@@ -175,7 +136,6 @@ int dispcc_rate_snapshot(dispcc_t* d, uint64_t words[3])
         words[i] = i ? a : a & 0x7fffffffu;
     }
     return 1;
-#endif
 }
 
 static gcc_commit_result_t send_vote(dispcc_t* d, uint32_t data, uint32_t sleep_data,
@@ -209,10 +169,6 @@ static gcc_commit_result_t send_vote(dispcc_t* d, uint32_t data, uint32_t sleep_
 
 gcc_commit_result_t dispcc_rate_restore(dispcc_t* d, const uint64_t words[3])
 {
-#if defined(PEP_TARGET_8250)
-    (void)words;
-    return dispcc_probe(d) ? GCC_COMMIT_OK : GCC_COMMIT_DECLINED;
-#else
     uint32_t i;
     if (!words)
         return GCC_COMMIT_DECLINED;
@@ -221,7 +177,6 @@ gcc_commit_result_t dispcc_rate_restore(dispcc_t* d, const uint64_t words[3])
             return GCC_COMMIT_DECLINED;
     /* A zero request cancels this software vote; retain each bank's saved VALID bit. */
     return send_vote(d, (uint32_t)words[0], (uint32_t)words[1], (uint32_t)words[2]);
-#endif
 }
 
 static gcc_commit_result_t rate_vote(dispcc_t* d, uint32_t hz)
@@ -255,8 +210,7 @@ gcc_commit_result_t dispcc_branch_restore(dispcc_t* d, const gcc_clock_t* clock,
     }
     for (i = 0u; i < WAIT_POLLS; ++i) {
         if (dispcc_read(d, clock, &state) && state.enabled == (enable != 0) &&
-            (!enable || clock->kind == GCC_KIND_REQ || state.on ||
-             (state.cbcr & CBCR_CLK_HW_CTL)))
+            (!enable || state.on || (state.cbcr & CBCR_CLK_HW_CTL)))
             return GCC_COMMIT_OK;
         d->clocks.stall_microseconds(d->clocks.ctx, 1u);
     }
@@ -274,27 +228,6 @@ gcc_commit_result_t dispcc_commit(dispcc_t* d, const gcc_clock_t* clock, uint32_
         (hz && !dispcc_rate_group(clock)) || !dispcc_read(d, clock, &state))
         return GCC_COMMIT_DECLINED;
     before = d->write_sequence;
-#if defined(PEP_TARGET_8250)
-    if (dispcc_rate_group(clock) && update_rate) {
-        if (hz == 0u) {
-            *programmed_hz = 0u;
-        } else {
-            const gcc_freq_t* selected = NULL;
-            if (!dispcc_probe(d) || gcc_select_freq(clock, hz, &selected) != GCC_OK || !selected)
-                return GCC_COMMIT_DECLINED;
-            if (!gcc_src_ready(&d->clocks, selected->src_kind))
-                return GCC_COMMIT_DECLINED;
-            if (state.hz != selected->hz) {
-                ++d->write_sequence;
-                if (gcc_set_freq(&d->clocks, clock, selected) != GCC_OK) {
-                    d->quarantined = 1u;
-                    return GCC_COMMIT_UNCERTAIN;
-                }
-            }
-            *programmed_hz = selected->hz;
-        }
-    }
-#else
     if (dispcc_rate_group(clock) && enable && !update_rate &&
         (state.cmd_rcgr & CMD_RCGR_ROOT_OFF)) {
         hz = 19200000u;
@@ -306,7 +239,6 @@ gcc_commit_result_t dispcc_commit(dispcc_t* d, const gcc_clock_t* clock, uint32_
             return result;
         *programmed_hz = hz;
     }
-#endif
     if (!rate_only) {
         result = dispcc_branch_restore(d, clock, enable);
         if (result != GCC_COMMIT_OK) {
@@ -318,11 +250,6 @@ gcc_commit_result_t dispcc_commit(dispcc_t* d, const gcc_clock_t* clock, uint32_
         }
     }
     if (enable && !dispcc_verify(d, clock, hz)) {
-#if defined(PEP_TARGET_8250)
-        if (d->write_sequence == before && !dispcc_verify(d, clock, 0u)) {
-            return GCC_COMMIT_DECLINED;
-        }
-#endif
         d->quarantined = 1u;
         return GCC_COMMIT_UNCERTAIN;
     }

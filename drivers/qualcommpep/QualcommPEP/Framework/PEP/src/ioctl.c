@@ -11227,7 +11227,8 @@ VOID evt_io_dev_control(WDFQUEUE queue, WDFREQUEST req_arg, size_t output_buf_le
         }
 
         case IOCTL_PEP_VENDOR_88882098: {
-            /* pipa 2026-11-28: qcdx (Adreno) sends this at adapter start with {1,1} and expects out[0] == 1. */
+            /* pipa 2026-11-28: qcdx (Adreno) sends this at adapter start with input {1,1} and an 8-byte
+               output; it requires out[0] == 1 and stores byte 4 as a GPU feature flag. Answer "supported, 0". */
             ULONG* out = NULL;
             size_t out_sz = 0;
             status = WdfRequestRetrieveOutputBuffer(req_arg, 8, (PVOID*)&out, &out_sz);

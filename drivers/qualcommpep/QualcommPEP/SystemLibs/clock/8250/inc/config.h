@@ -20,9 +20,6 @@ typedef enum gcc_config_result {
 /* requires an externally established, exclusive GCC MMIO owner. Get reads the physical bit
  * twice, with no writes. */
 
-int gcc_clock_cfg_get(const gcc_io_t* io, const char* name, uint32_t selector, uint32_t* enabled);
-gcc_config_result_t gcc_clock_cfg_set(const gcc_io_t* io, const char* name, uint32_t selector,
-                                      uint32_t enabled);
 int gcc_ufs_ice_mem_core_get(const gcc_io_t* io, const char* name, uint32_t* enabled);
 gcc_config_result_t gcc_ufs_ice_mem_core_set(const gcc_io_t* io, const char* name,
                                              uint32_t enabled);

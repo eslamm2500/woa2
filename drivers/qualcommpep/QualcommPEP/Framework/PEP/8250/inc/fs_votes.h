@@ -3,7 +3,7 @@
 
 #include "gdsc_native.h"
 
-#define FS_VOTE_CLIENTS 32u
+#define FS_VOTE_CLIENTS 12u
 
 typedef struct fs_vote_client {
     char path[256];

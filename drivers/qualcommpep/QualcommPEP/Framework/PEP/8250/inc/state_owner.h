@@ -13,8 +13,6 @@ typedef struct comp_state_owner {
     power_dev_t sets[32][32];
     uint64_t owner_epoch;
     uint32_t comp_mask;
-    uint32_t saved_pstate_mask[32];
-    uint8_t saved_pstate[32][32];
     uint8_t bound;
     uint8_t quarantined;
 } comp_state_owner_t;
@@ -27,7 +25,6 @@ typedef struct comp_state_work {
     const power_pstate_program_t* program_refs[32];
     uint32_t po_fx_selectors[32];
     power_scratch_t scratch;
-    program_idx_t scratch_idx;
 } comp_state_work_t;
 
 int comp_owner_bind(comp_state_owner_t* owner, const program_idx_t* idx, uint64_t epoch);
@@ -50,11 +47,6 @@ comp_owner_execute_f_state(comp_state_owner_t* owner, const void* pinned_desc, s
                            uint32_t comp, uint32_t f_state, const power_dev_t* physical_d0,
                            const power_backend_t* verified_provider, uint64_t current_owner_epoch,
                            comp_state_work_t* nonpaged_work, power_execution_t* trace);
-power_result_t
-comp_owner_execute_f_exit(comp_state_owner_t* owner, const void* pinned_desc, size_t desc_bytes,
-                          uint32_t comp, uint32_t f_state, const power_dev_t* physical_d0,
-                          const power_backend_t* verified_provider, uint64_t current_owner_epoch,
-                          comp_state_work_t* nonpaged_work, power_execution_t* trace);
 
 /* pofx P-state requests are distinct from an F-state's nested adjustments. */
 power_result_t

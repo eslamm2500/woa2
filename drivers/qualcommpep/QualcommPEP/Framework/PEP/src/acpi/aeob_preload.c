@@ -72,8 +72,7 @@ static aeob_status_t find(reader_t* r, span_t parent, const char* name, uint32_t
         if (!label(r, child, name, &inner))
             continue;
         if (id != UINT32_MAX) {
-            uint32_t limit = text(r, child, "PSTATE") ? 128u : 32u;
-            if (!next(r, child, &inner, &n) || !number(r, n, &value) || value >= limit)
+            if (!next(r, child, &inner, &n) || !number(r, n, &value) || value >= 32u)
                 return AEO_B_INVALID;
             if (value != id)
                 continue;
@@ -179,7 +178,7 @@ static aeob_status_t emit(reader_t* r, span_t program, size_t pos, span_t compon
             inner = params.begin;
             if (kind != AEOB_F_STATE || !next(r, params, &inner, &n) ||
                 !number(r, n, &target_set) || target_set >= 32u || !next(r, params, &inner, &n) ||
-                !number(r, n, &target) || target >= 128u || inner != params.end)
+                !number(r, n, &target) || target >= 32u || inner != params.end)
                 return AEO_B_INVALID;
             status = find(r, component, "PSTATE_SET", target_set, &pset);
             if (status == AEO_B_NOT_FOUND && target_set == 0u)
@@ -249,7 +248,7 @@ static aeob_status_t component(reader_t* r, span_t comp, uint32_t id)
             (sets & (UINT32_C(1) << set)))
             return AEO_B_INVALID;
         sets |= UINT32_C(1) << set;
-        status = selector(r, child, "PRELOAD_PSTATE", 128u, &p);
+        status = selector(r, child, "PRELOAD_PSTATE", 32u, &p);
         if (status != AEO_B_OK)
             return status;
         if (p == UINT32_MAX)
@@ -257,7 +256,7 @@ static aeob_status_t component(reader_t* r, span_t comp, uint32_t id)
         status = find(r, child, "PSTATE", p, &n);
         if (status != AEO_B_OK)
             return status;
-        status = selector(r, child, "INIT_PSTATE", 128u, &initial_p);
+        status = selector(r, child, "INIT_PSTATE", 32u, &initial_p);
         if (status != AEO_B_OK)
             return status;
         if ((r->has_device_states && r->device_state != 0u) ||
@@ -271,13 +270,13 @@ static aeob_status_t component(reader_t* r, span_t comp, uint32_t id)
         ++r->result->p_states;
     }
     if (!sets) {
-        status = selector(r, comp, "PRELOAD_PSTATE", 128u, &p);
+        status = selector(r, comp, "PRELOAD_PSTATE", 32u, &p);
         if (status != AEO_B_OK || p == UINT32_MAX)
             return status;
         status = find(r, comp, "PSTATE", p, &n);
         if (status != AEO_B_OK)
             return status;
-        status = selector(r, comp, "INIT_PSTATE", 128u, &initial_p);
+        status = selector(r, comp, "INIT_PSTATE", 32u, &initial_p);
         if (status != AEO_B_OK)
             return status;
         if ((r->has_device_states && r->device_state != 0u) ||

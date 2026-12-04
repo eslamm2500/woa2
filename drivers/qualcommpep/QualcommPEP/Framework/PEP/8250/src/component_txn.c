@@ -3,7 +3,6 @@
  * PSTATE_ADJUST apply callback. */
 
 #include "state_txn.h"
-#include "aeob_idx.h"
 #include <string.h>
 
 static int valid_path(const char* path, size_t size)
@@ -78,7 +77,7 @@ power_result_t power_expand_comp_f_state(const power_sequence_t* fstate, uint32_
             uint32_t set = action->u.pstate_adjust.fields[0];
             uint32_t state = action->u.pstate_adjust.fields[1];
             const power_pstate_program_t* match = NULL;
-            if (set >= set_cnt || state >= AEOB_MAX_PSTATES)
+            if (set >= set_cnt || state >= 32u || (selection->used_sets & (1u << set)))
                 goto fail;
             for (j = 0; j < program_cnt; ++j) {
                 const power_pstate_program_t* p = programs[j];
@@ -148,7 +147,7 @@ power_result_t power_execute_comp_f_state(const power_sequence_t* fstate, uint32
     for (i = 0; i < set_cnt; ++i)
         if ((selection.used_sets & (1u << i)) != 0u) {
             if (sets[i].quarantined || (!sets[i].state_known && selection.target_state[i] != 0u) ||
-                (sets[i].state_known && sets[i].current_d_state >= AEOB_MAX_PSTATES))
+                (sets[i].state_known && sets[i].current_d_state >= 32u))
                 return (trace->result = POWER_NO_KNOWN_STATE);
         }
     /* execute ONCE under the backend's res lock: all three UFS P-state sets share snapshots, a
@@ -205,7 +204,7 @@ power_result_t power_execute_p_state_batch_from_f_state(
     for (i = 0u; i < cnt; ++i) {
         const power_pstate_program_t* p = programs[i];
         uint32_t mask;
-        if (!p || p->comp != comp || p->set >= set_cnt || p->state >= AEOB_MAX_PSTATES ||
+        if (!p || p->comp != comp || p->set >= set_cnt || p->state >= 32u ||
             p->resources.target_d_state != p->state ||
             !same_path(p->resources.dev_path, dev_path, 256u) ||
             p->resources.action_cnt > POWER_MAX_ACTIONS ||
@@ -216,7 +215,7 @@ power_result_t power_execute_p_state_batch_from_f_state(
             goto invalid;
         used |= mask;
         if (sets[p->set].quarantined || (!sets[p->set].state_known && p->state != 0u) ||
-            (sets[p->set].state_known && sets[p->set].current_d_state >= AEOB_MAX_PSTATES)) {
+            (sets[p->set].state_known && sets[p->set].current_d_state >= 32u)) {
             result = POWER_NO_KNOWN_STATE;
             goto failed;
         }

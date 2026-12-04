@@ -41,9 +41,6 @@ typedef struct aeob_validation {
     aeob_res_failure_t failure;
     uint32_t footswitch_cnt;
     uint32_t npa_res_cnt;
-    uint32_t pmic_wled_cnt;
-    uint32_t pstate_save_cnt;
-    uint32_t pstate_restore_cnt;
 } aeob_validation_t;
 
 aeob_status_t aeo_b_validate_molokai_dev_d_state(const void* buf, size_t avail_bytes,

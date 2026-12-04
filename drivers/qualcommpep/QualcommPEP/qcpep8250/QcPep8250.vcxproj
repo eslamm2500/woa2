@@ -971,7 +971,6 @@
       <ObjectFileName>$(IntDir)qmp.obj</ObjectFileName>
     </ClCompile>
     <ClInclude Include="..\Framework\PEP\8250\inc\qmp_win.h" />
-    <ClInclude Include="..\Framework\PEP\8250\inc\ufs_hc_guard.h" />
     <ClInclude Include="..\SystemLibs\GLINK\inc\qmp.h" />
     <ClInclude Include="..\api\qmp_service.h" />
   </ItemGroup>

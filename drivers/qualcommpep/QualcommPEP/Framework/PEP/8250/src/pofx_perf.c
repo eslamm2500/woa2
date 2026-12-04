@@ -46,8 +46,8 @@ int po_fx_endpoint_ready(const pofx_perf_endpoint_t* e, uint64_t epoch, uint32_t
         if (!po_fx_catalog_resolve_set(e->catalog, comp, s, &selector, &cnt) || !cnt)
             return 0;
         state = &e->owner->sets[comp][selector];
-        if (!state->state_known || state->quarantined || state->current_d_state >= AEOB_MAX_PSTATES ||
-            !AEOB_PSTATE_TEST(e->owner->idx.p_state_mask[comp][selector], state->current_d_state))
+        if (!state->state_known || state->quarantined || state->current_d_state >= 32u ||
+            !(e->owner->idx.p_state_mask[comp][selector] & (UINT32_C(1) << state->current_d_state)))
             return 0;
     }
     return 1;
@@ -189,17 +189,15 @@ int po_fx_producer_prepare(pofx_producer_t* p, const void* blob, size_t bytes, c
                            uint32_t cnt, const power_dev_t* d0, const power_backend_t* provider,
                            uint64_t epoch, runtime_desc_info_t* scratch, comp_state_work_t* work)
 {
-    program_idx_t* idx;
+    program_idx_t idx;
     power_execution_t trace;
     uint32_t comp, set, selector, states, state;
     if (!p || p->retain || p->published || !blob || !bytes || !path || !cnt || cnt > 32u || !d0 ||
         !d0->state_known || d0->quarantined || d0->current_d_state != 0u || !provider || !epoch ||
-        !scratch || !work || p->owner.bound || p->catalog.bound || p->endpoint.bound)
+        !scratch || !work || p->owner.bound || p->catalog.bound || p->endpoint.bound ||
+        !program_idx_describe(blob, bytes, path, scratch, &idx))
         return 0;
-    idx = &work->scratch_idx;
-    if (!program_idx_describe(blob, bytes, path, scratch, idx))
-        return 0;
-    if (!po_fx_catalog_bind(&p->catalog, idx, cnt) || !comp_owner_bind(&p->owner, idx, epoch))
+    if (!po_fx_catalog_bind(&p->catalog, &idx, cnt) || !comp_owner_bind(&p->owner, &idx, epoch))
         goto no_votes;
     p->owner_epoch = epoch;
     p->desc = blob;
@@ -207,8 +205,8 @@ int po_fx_producer_prepare(pofx_producer_t* p, const void* blob, size_t bytes, c
     p->provider = provider;
     /* validate every initial program before issuing the first vote. */
     for (comp = 0u; comp < cnt; ++comp) {
-        if (!(idx->f_state_mask[comp] & 1u) || !p->catalog.set_cnt[comp] ||
-            program_idx_compile(idx, blob, bytes, PROGRAM_F_STATE, comp, 0u, 0u, &work->f_state,
+        if (!(idx.f_state_mask[comp] & 1u) || !p->catalog.set_cnt[comp] ||
+            program_idx_compile(&idx, blob, bytes, PROGRAM_F_STATE, comp, 0u, 0u, &work->f_state,
                                 NULL) != POWER_OK)
             goto no_votes;
         for (set = 0u; set < p->catalog.set_cnt[comp]; ++set) {
@@ -218,7 +216,7 @@ int po_fx_producer_prepare(pofx_producer_t* p, const void* blob, size_t bytes, c
                 uint32_t desc_state;
                 if (!po_fx_catalog_resolve_state(&p->catalog, comp, set, state, NULL,
                                                  &desc_state) ||
-                    program_idx_compile(idx, blob, bytes, PROGRAM_P_STATE, comp, selector,
+                    program_idx_compile(&idx, blob, bytes, PROGRAM_P_STATE, comp, selector,
                                         desc_state, NULL, &work->p_states[0]) != POWER_OK)
                     goto no_votes;
             }
@@ -259,7 +257,7 @@ static int verify_f1_release(const pofx_producer_t* p, uint32_t comp, comp_state
 {
     const program_idx_t* idx = &p->owner.idx;
     power_pstate_selection_t selection;
-    uint32_t i, j, n = 0u, seen = 0u, final_target[32] = {0};
+    uint32_t i, n = 0u;
     const uint32_t required = idx->p_state_set_mask[comp];
     if (!(idx->f_state_mask[comp] & 2u) ||
         program_idx_compile(idx, p->desc, p->desc_bytes, PROGRAM_F_STATE, comp, 0u, 1u,
@@ -268,34 +266,20 @@ static int verify_f1_release(const pofx_producer_t* p, uint32_t comp, comp_state
     for (i = 0u; i < work->f_state.action_cnt; ++i) {
         const power_action_t* a = &work->f_state.actions[i];
         uint32_t set, state;
-        int dup = 0;
         if (a->kind != POWER_PSTATE_ADJUST)
             continue;
         set = a->u.pstate_adjust.fields[0];
         state = a->u.pstate_adjust.fields[1];
-        if (set >= 32u || state >= AEOB_MAX_PSTATES || !(required & (UINT32_C(1) << set)) ||
-            !AEOB_PSTATE_TEST(idx->p_state_mask[comp][set], state))
-            return 0;
-        seen |= UINT32_C(1) << set;
-        final_target[set] = state;
-        for (j = 0u; j < n; ++j)
-            if (work->p_states[j].set == set && work->p_states[j].state == state) {
-                dup = 1;
-                break;
-            }
-        if (dup)
-            continue;
-        if (n >= 32u || program_idx_compile(idx, p->desc, p->desc_bytes, PROGRAM_P_STATE, comp, set,
-                                            state, NULL, &work->p_states[n]) != POWER_OK)
+        if (set >= 32u || state >= 32u || n >= 32u || !(required & (UINT32_C(1) << set)) ||
+            !(idx->p_state_mask[comp][set] & (UINT32_C(1) << state)) ||
+            !p->owner.sets[comp][set].state_known || p->owner.sets[comp][set].quarantined ||
+            p->owner.sets[comp][set].current_d_state != state ||
+            program_idx_compile(idx, p->desc, p->desc_bytes, PROGRAM_P_STATE, comp, set, state,
+                                NULL, &work->p_states[n]) != POWER_OK)
             return 0;
         work->program_refs[n] = &work->p_states[n];
         ++n;
     }
-    for (i = 0u; i < 32u; ++i)
-        if ((seen & (UINT32_C(1) << i)) &&
-            (!p->owner.sets[comp][i].state_known || p->owner.sets[comp][i].quarantined ||
-             p->owner.sets[comp][i].current_d_state != final_target[i]))
-            return 0;
     if (required) {
         if (power_expand_comp_f_state(&work->f_state, comp, work->program_refs, n, 32u,
                                       &work->expanded, &selection) != POWER_OK ||
@@ -318,7 +302,7 @@ int po_fx_producer_release(pofx_producer_t* p, const power_dev_t* d3, const void
                            size_t d3bytes, runtime_desc_info_t* desc_work,
                            power_sequence_t* sequence_work, comp_state_work_t* work, uint64_t epoch)
 {
-    program_idx_t* d3index;
+    program_idx_t d3index;
     uint32_t comp;
     int verified;
     if (!p || !p->retain || p->published || p->endpoint.bound || !p->desc || !p->desc_bytes ||
@@ -328,7 +312,6 @@ int po_fx_producer_release(pofx_producer_t* p, const power_dev_t* d3, const void
         !sequence_work || !work || !p->provider->lock || !p->provider->unlock ||
         !p->provider->verify_current_state)
         return 0;
-    d3index = &work->scratch_idx;
     for (comp = 0u; comp < 32u; ++comp) {
         const power_dev_t* state;
         if (!(p->owner.comp_mask & (UINT32_C(1) << comp)))
@@ -339,9 +322,9 @@ int po_fx_producer_release(pofx_producer_t* p, const power_dev_t* d3, const void
             !verify_f1_release(p, comp, work))
             return 0;
     }
-    if (!program_idx_describe(d3blob, d3bytes, p->owner.idx.path, desc_work, d3index) ||
-        !d3index->has_d3 || !(d3index->d_state_mask & 8u) ||
-        program_idx_compile(d3index, d3blob, d3bytes, PROGRAM_D_STATE, 0u, 0u, 3u, sequence_work,
+    if (!program_idx_describe(d3blob, d3bytes, p->owner.idx.path, desc_work, &d3index) ||
+        !d3index.has_d3 || !(d3index.d_state_mask & 8u) ||
+        program_idx_compile(&d3index, d3blob, d3bytes, PROGRAM_D_STATE, 0u, 0u, 3u, sequence_work,
                             NULL) != POWER_OK ||
         !sequence_work->action_cnt || sequence_work->target_d_state != 3u ||
         strcmp(sequence_work->dev_path, p->owner.idx.path))
@@ -359,10 +342,9 @@ int po_fx_producer_release(pofx_producer_t* p, const power_dev_t* d3, const void
                 continue;
             set = action->u.pstate_adjust.fields[0];
             state = action->u.pstate_adjust.fields[1];
-            if (p->owner.comp_mask != 1u || refs >= 32u || set >= 32u ||
-                state >= AEOB_MAX_PSTATES ||
+            if (p->owner.comp_mask != 1u || refs >= 32u || set >= 32u || state >= 32u ||
                 !(p->owner.idx.p_state_set_mask[0] & (UINT32_C(1) << set)) ||
-                !AEOB_PSTATE_TEST(p->owner.idx.p_state_mask[0][set], state) ||
+                !(p->owner.idx.p_state_mask[0][set] & (UINT32_C(1) << state)) ||
                 !p->owner.sets[0][set].state_known || p->owner.sets[0][set].quarantined ||
                 p->owner.sets[0][set].current_d_state != state ||
                 program_idx_compile(&p->owner.idx, p->desc, p->desc_bytes, PROGRAM_P_STATE, 0u, set,

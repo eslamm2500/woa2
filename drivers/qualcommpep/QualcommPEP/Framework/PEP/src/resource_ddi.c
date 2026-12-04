@@ -179,7 +179,7 @@ typedef struct runtime_dev_record {
 /* the total quota bounds the retained bytes whatever a peer submits. */
 
 #define RUNTIME_MAX_RECORDS 128u
-#define RUNTIME_MAX_BYTES (512u * 1024u)
+#define RUNTIME_MAX_BYTES (64u * 1024u)
 #define RUNTIME_MAX_TOTAL_BYTES (4u * 1024u * 1024u)
 
 static LIST_ENTRY g_runtime_devices;
@@ -328,54 +328,14 @@ static BOOLEAN ascii_path_equal(_In_z_ const CHAR* a, _In_z_ const CHAR* b)
  * runtime_blob_release_owner, so it may - and must - keep passing the same pointer here
  * once per device of the submission; each. */
 
-static runtime_blob_t* runtime_blob_merge_aeob(_In_reads_bytes_(a_bytes) const VOID* a_buf,
-                                               _In_ ULONG a_bytes,
-                                               _In_reads_bytes_(b_bytes) const VOID* b_buf,
-                                               _In_ ULONG b_bytes)
-{
-    const ULONG hdr = FIELD_OFFSET(ACPI_EVAL_OUTPUT_BUFFER, Argument);
-    const ACPI_EVAL_OUTPUT_BUFFER* a = (const ACPI_EVAL_OUTPUT_BUFFER*)a_buf;
-    const ACPI_EVAL_OUTPUT_BUFFER* b = (const ACPI_EVAL_OUTPUT_BUFFER*)b_buf;
-    ULONG b_payload, merged_bytes, total_cnt;
-    runtime_blob_t* merged;
-    ACPI_EVAL_OUTPUT_BUFFER* out;
-    if (!a || !b || a_bytes < hdr || b_bytes < hdr || a_bytes != a->Length ||
-        b_bytes != b->Length || a->Count == 0u || b->Count == 0u)
-        return NULL;
-    b_payload = b_bytes - hdr;
-    if (b_payload > RUNTIME_MAX_BYTES - a_bytes || b->Count > 0xFFFFFFFFu - a->Count)
-        return NULL;
-    merged_bytes = a_bytes + b_payload;
-    total_cnt = a->Count + b->Count;
-    merged = (runtime_blob_t*)ExAllocatePool2(
-        POOL_FLAG_NON_PAGED, FIELD_OFFSET(runtime_blob_t, data) + merged_bytes, POOL_TAG);
-    if (!merged)
-        return NULL;
-    InitializeListHead(&merged->link);
-    merged->ref = 1;
-    merged->charged = FALSE;
-    merged->bytes = merged_bytes;
-    RtlCopyMemory(merged->data, a_buf, a_bytes);
-    RtlCopyMemory(merged->data + a_bytes, (const UCHAR*)b_buf + hdr, b_payload);
-    out = (ACPI_EVAL_OUTPUT_BUFFER*)merged->data;
-    out->Length = merged_bytes;
-    out->Count = total_cnt;
-    return merged;
-}
-
 static NTSTATUS runtime_res_record(_In_z_ const CHAR* path, _In_ ULONG comp_mask,
                                    _Inout_ runtime_blob_t* blob)
 {
     runtime_dev_record_t* rec;
     runtime_dev_record_t* old = NULL;
-    runtime_blob_t* cur_blob = blob;
-    runtime_blob_t* merged_owner = NULL;
-    runtime_blob_t* snap_blob = NULL;
     runtime_blob_t* dead = NULL;
-    runtime_blob_t* dead_snap = NULL;
     PLIST_ENTRY e;
     SIZE_T add, drop, held;
-    ULONG attempt, final_mask = comp_mask;
     size_t n = 0;
     if (!g_runtime_devices_ready || !path || !blob)
         return STATUS_INVALID_DEVICE_STATE;
@@ -392,131 +352,67 @@ static NTSTATUS runtime_res_record(_In_z_ const CHAR* path, _In_ ULONG comp_mask
     rec->comp_desc = (UCHAR)(comp_mask != 0u);
     rec->registered_at100ns = KeQueryInterruptTime();
 
-    for (attempt = 0; attempt < 2u; ++attempt) {
-        ExAcquireFastMutex(&g_runtime_devices_lock);
-        if (!g_runtime_devices_ready) {
-            ExReleaseFastMutex(&g_runtime_devices_lock);
-            if (merged_owner)
-                runtime_blob_release_owner(merged_owner);
-            ExFreePool(rec);
-            return STATUS_INVALID_DEVICE_STATE;
-        }
-        old = NULL;
-        for (e = g_runtime_devices.Flink; e != &g_runtime_devices; e = e->Flink) {
-            runtime_dev_record_t* r = CONTAINING_RECORD(e, runtime_dev_record_t, link);
-            if (ascii_path_equal(r->path, path) && r->comp_desc == rec->comp_desc) {
-                old = r;
-                break;
-            }
-        }
-        /* Disjoint component submissions for the same path (e.g. C0..C11 passed one at a time)
-         * accumulate rather than overwriting earlier components. */
-        if (old && old->comp_desc && rec->comp_desc && old->comp_mask && comp_mask &&
-            (old->comp_mask & comp_mask) == 0u && (!snap_blob || snap_blob != old->blob)) {
-            runtime_blob_t* new_snap = old->blob;
-            ULONG old_mask = old->comp_mask;
-            ++new_snap->ref;
-            ExReleaseFastMutex(&g_runtime_devices_lock);
-            if (snap_blob) {
-                ExAcquireFastMutex(&g_runtime_devices_lock);
-                dead_snap = runtime_blob_release_locked(snap_blob);
-                ExReleaseFastMutex(&g_runtime_devices_lock);
-                if (dead_snap) {
-                    ExFreePool(dead_snap);
-                    dead_snap = NULL;
-                }
-            }
-            if (merged_owner) {
-                runtime_blob_release_owner(merged_owner);
-                merged_owner = NULL;
-            }
-            merged_owner = runtime_blob_merge_aeob(new_snap->data, new_snap->bytes, blob->data,
-                                                   blob->bytes);
-            if (!merged_owner) {
-                ExAcquireFastMutex(&g_runtime_devices_lock);
-                dead_snap = runtime_blob_release_locked(new_snap);
-                ExReleaseFastMutex(&g_runtime_devices_lock);
-                if (dead_snap)
-                    ExFreePool(dead_snap);
-                ExFreePool(rec);
-                return STATUS_INVALID_BUFFER_SIZE;
-            }
-            snap_blob = new_snap;
-            cur_blob = merged_owner;
-            final_mask = old_mask | comp_mask;
-            continue;
-        }
-        break;
-    }
-    if (attempt == 2u) {
-        if (snap_blob) {
-            ExAcquireFastMutex(&g_runtime_devices_lock);
-            dead_snap = runtime_blob_release_locked(snap_blob);
-            ExReleaseFastMutex(&g_runtime_devices_lock);
-            if (dead_snap)
-                ExFreePool(dead_snap);
-        }
-        if (merged_owner)
-            runtime_blob_release_owner(merged_owner);
-        ExFreePool(rec);
-        return STATUS_RETRY;
-    }
+    ExAcquireFastMutex(&g_runtime_devices_lock);
+    /* the teardown clears this flag with the lock held, so the check above it - which is
+     * unsynchronized - is not enough on its own: without this one a record could be inserted
+     * into an already drained registry and leak with the blob it references. */
 
+    if (!g_runtime_devices_ready) {
+        ExReleaseFastMutex(&g_runtime_devices_lock);
+        ExFreePool(rec);
+        return STATUS_INVALID_DEVICE_STATE;
+    }
+    /* locate the record this one replaces WITHOUT unlinking it yet: the two quotas below must
+     * be able to refuse this submission and leave the registry exactly as it was. */
+
+    for (e = g_runtime_devices.Flink; e != &g_runtime_devices; e = e->Flink) {
+        runtime_dev_record_t* r = CONTAINING_RECORD(e, runtime_dev_record_t, link);
+        if (ascii_path_equal(r->path, path) && r->comp_desc == rec->comp_desc) {
+            old = r;
+            break;
+        }
+    }
     if (!old && g_runtime_dev_cnt >= RUNTIME_MAX_RECORDS) {
         held = g_runtime_dev_cnt;
-        if (snap_blob)
-            dead_snap = runtime_blob_release_locked(snap_blob);
         ExReleaseFastMutex(&g_runtime_devices_lock);
-        if (dead_snap)
-            ExFreePool(dead_snap);
-        if (merged_owner)
-            runtime_blob_release_owner(merged_owner);
         ExFreePool(rec);
         TraceEvents(TRACE_LEVEL_WARNING, TRACE_RESOURCE,
                     "ddi: path=%s record limit reached held=%Iu", path, held);
         return STATUS_QUOTA_EXCEEDED;
     }
+    /* the quota counts a submission once, however many of its devices are recorded: this
+     * insert adds its bytes only if no record has charged the blob yet - ref cannot be used
+     * for that test, because the submitting thread already holds a reference - and the record
+     * being replaced returns its bytes only if. */
 
-    add = cur_blob->charged ? (SIZE_T)0 : (SIZE_T)cur_blob->bytes;
-    drop = (old && old->blob != cur_blob &&
-            old->blob->ref == (old->blob == snap_blob ? 2 : 1) && old->blob->charged)
+    add = blob->charged ? (SIZE_T)0 : (SIZE_T)blob->bytes;
+    drop = (old && old->blob != blob && old->blob->ref == 1 && old->blob->charged)
                ? (SIZE_T)old->blob->bytes
                : (SIZE_T)0;
     if (g_runtime_retained_bytes - drop + add > (SIZE_T)RUNTIME_MAX_TOTAL_BYTES) {
         held = g_runtime_retained_bytes;
-        if (snap_blob)
-            dead_snap = runtime_blob_release_locked(snap_blob);
         ExReleaseFastMutex(&g_runtime_devices_lock);
-        if (dead_snap)
-            ExFreePool(dead_snap);
-        if (merged_owner)
-            runtime_blob_release_owner(merged_owner);
         ExFreePool(rec);
         TraceEvents(TRACE_LEVEL_WARNING, TRACE_RESOURCE,
                     "ddi: path=%s byte limit reached held=%Iu requested=%Iu", path, held, add);
         return STATUS_QUOTA_EXCEEDED;
     }
+    /* reference before release, so that re-recording a path against the blob it already holds
+     * cannot take the count through zero. */
 
-    rec->comp_mask = final_mask;
-    rec->blob = cur_blob;
-    runtime_blob_add_record_locked(cur_blob);
+    rec->blob = blob;
+    runtime_blob_add_record_locked(blob);
     if (old) {
         RemoveEntryList(&old->link);
         dead = runtime_blob_release_locked(old->blob);
         old->blob = NULL;
     }
-    if (snap_blob)
-        dead_snap = runtime_blob_release_locked(snap_blob);
     InsertTailList(&g_runtime_devices, &rec->link);
     if (!old)
         ++g_runtime_dev_cnt;
     ExReleaseFastMutex(&g_runtime_devices_lock);
-    if (merged_owner)
-        runtime_blob_release_owner(merged_owner);
     if (old)
         ExFreePool(old);
-    if (dead_snap && dead_snap != dead)
-        ExFreePool(dead_snap);
     if (dead)
         ExFreePool(dead);
     return STATUS_SUCCESS;
@@ -728,10 +624,7 @@ static NTSTATUS parse_comp_res_buf_impl(_In_ component_resource_buffers_ptr_t co
                                         _Inout_ resource_parse_result_ptr_t pep_result)
 {
     ULONGLONG cnt, i;
-    const ULONG hdr = FIELD_OFFSET(ACPI_EVAL_OUTPUT_BUFFER, Argument);
-    ULONG total_bytes = hdr, total_cnt = 0u, non_empty = 0u;
     NTSTATUS st = STATUS_INVALID_PARAMETER;
-    PACPI_EVAL_OUTPUT_BUFFER merged;
     if (!pep_result)
         return STATUS_INVALID_PARAMETER;
     pep_result_init_fail(pep_result, RESOURCE_ERROR_CRITICAL, RESOURCE_PARSE_FAILED);
@@ -742,60 +635,10 @@ static NTSTATUS parse_comp_res_buf_impl(_In_ component_resource_buffers_ptr_t co
     cnt = comp_output_buf->ComponentCount;
     if (cnt == 0u || cnt > 1024u)
         return STATUS_INVALID_PARAMETER;
-    if (cnt == 1u) {
-        PACPI_EVAL_OUTPUT_BUFFER ob = comp_output_buf->ComponentResourceDataList[0];
-        if (!ob)
-            return STATUS_INVALID_PARAMETER;
-        return parse_desc_validated(ob, pep_result, "component");
-    }
     for (i = 0; i < cnt; i++) {
-        ddi_parse_stats_t stats;
         PACPI_EVAL_OUTPUT_BUFFER ob = comp_output_buf->ComponentResourceDataList[i];
         if (!ob)
             return STATUS_INVALID_PARAMETER;
-        st = ddi_parse_acpi_output_buf(ob, &stats);
-        if (!NT_SUCCESS(st))
-            return st;
-        if (aeo_b_empty(ob, ob->Length) || ob->Count == 0u || ob->Length < hdr)
-            continue;
-        if (ob->Length - hdr > AEOB_MAX_SIZE - total_bytes ||
-            ob->Count > AEOB_MAX_ARGUMENTS - total_cnt) {
-            total_bytes = AEOB_MAX_SIZE + 1u;
-            break;
-        }
-        total_bytes += ob->Length - hdr;
-        total_cnt += ob->Count;
-        ++non_empty;
-    }
-    if (non_empty == 0u) {
-        pep_result->errorLevel = RESOURCE_ERROR_NONE;
-        pep_result->eStatus = RESOURCE_PARSE_VALID;
-        return STATUS_SUCCESS;
-    }
-    if (total_bytes <= RUNTIME_MAX_BYTES) {
-        ULONG off = hdr;
-        merged = (PACPI_EVAL_OUTPUT_BUFFER)ExAllocatePool2(POOL_FLAG_NON_PAGED, total_bytes,
-                                                           POOL_TAG);
-        if (!merged) {
-            pep_result->eStatus = RESOURCE_PARSE_INTERNAL_FAILURE;
-            return STATUS_INSUFFICIENT_RESOURCES;
-        }
-        merged->Signature = ACPI_EVAL_OUTPUT_BUFFER_SIGNATURE;
-        merged->Length = total_bytes;
-        merged->Count = total_cnt;
-        for (i = 0; i < cnt; i++) {
-            PACPI_EVAL_OUTPUT_BUFFER ob = comp_output_buf->ComponentResourceDataList[i];
-            if (aeo_b_empty(ob, ob->Length) || ob->Count == 0u || ob->Length < hdr)
-                continue;
-            RtlCopyMemory((UCHAR*)merged + off, (const UCHAR*)ob + hdr, ob->Length - hdr);
-            off += ob->Length - hdr;
-        }
-        st = parse_desc_validated(merged, pep_result, "component");
-        ExFreePool(merged);
-        return st;
-    }
-    for (i = 0; i < cnt; i++) {
-        PACPI_EVAL_OUTPUT_BUFFER ob = comp_output_buf->ComponentResourceDataList[i];
         st = parse_desc_validated(ob, pep_result, "component");
         if (!NT_SUCCESS(st))
             return st;

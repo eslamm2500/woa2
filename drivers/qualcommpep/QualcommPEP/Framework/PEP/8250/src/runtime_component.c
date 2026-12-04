@@ -189,22 +189,18 @@ static int append(runtime_comp_t* s, const power_sequence_t* p, uint32_t lane)
     return 1;
 }
 
-static int map_f_phase(runtime_comp_t* s, uint32_t comp, uint32_t state, int exit_phase,
-                       comp_state_work_t* w, int current)
+static int map_f(runtime_comp_t* s, uint32_t comp, uint32_t state, comp_state_work_t* w,
+                 int current)
 {
-    uint32_t i;
+    uint32_t i, used = 0u;
     program_idx_t* idx = &s->owner.idx;
-    power_result_t r;
-    if (comp >= s->components || state >= 32u)
-        return 0;
-    r = exit_phase ? program_idx_compile_f_exit(idx, s->desc, s->bytes, comp, state, &w->f_state)
-                   : program_idx_compile(idx, s->desc, s->bytes, PROGRAM_F_STATE, comp, 0u, state,
-                                         &w->f_state, NULL);
-    if (r != POWER_OK)
+    if (comp >= s->components || state >= 32u ||
+        program_idx_compile(idx, s->desc, s->bytes, PROGRAM_F_STATE, comp, 0u, state, &w->f_state,
+                            NULL) != POWER_OK)
         return 0;
     memset(&s->expected, 0, sizeof(s->expected));
     memcpy(s->expected.dev_path, idx->path, 256u);
-    s->expected.target_d_state = exit_phase ? 0u : state;
+    s->expected.target_d_state = state;
     s->comp = comp;
     s->work = w;
     for (i = 0u; i < w->f_state.action_cnt; ++i) {
@@ -213,6 +209,9 @@ static int map_f_phase(runtime_comp_t* s, uint32_t comp, uint32_t state, int exi
             uint32_t set = a->u.pstate_adjust.fields[0], target = a->u.pstate_adjust.fields[1];
             if (set >= 32u)
                 return 0;
+            if (used & (UINT32_C(1) << set))
+                return 0;
+            used |= UINT32_C(1) << set;
             if (current) {
                 if (!s->owner.sets[comp][set].state_known || s->owner.sets[comp][set].quarantined)
                     return 0;
@@ -230,34 +229,6 @@ static int map_f_phase(runtime_comp_t* s, uint32_t comp, uint32_t state, int exi
             s->lane[n] = LANE_F;
             ++s->expected.action_cnt;
         }
-    }
-    return 1;
-}
-
-static int map_f(runtime_comp_t* s, uint32_t comp, uint32_t state, comp_state_work_t* w,
-                 int current)
-{
-    return map_f_phase(s, comp, state, 0, w, current);
-}
-
-static int map_p_raw(runtime_comp_t* s, uint32_t comp, const uint32_t* sets,
-                     const uint32_t* states, uint32_t cnt, comp_state_work_t* w)
-{
-    uint32_t i, used = 0u;
-    if (!sets || !states || !cnt || cnt > 32u || comp >= s->components)
-        return 0;
-    memset(&s->expected, 0, sizeof(s->expected));
-    memcpy(s->expected.dev_path, s->owner.idx.path, 256u);
-    s->comp = comp;
-    s->work = w;
-    for (i = 0u; i < cnt; ++i) {
-        uint32_t set = sets[i];
-        if (set >= 32u || (used & (UINT32_C(1) << set)) ||
-            program_idx_compile(&s->owner.idx, s->desc, s->bytes, PROGRAM_P_STATE, comp, set,
-                                states[i], NULL, &w->p_states[0]) != POWER_OK ||
-            !append(s, &w->p_states[0].resources, set))
-            return 0;
-        used |= UINT32_C(1) << set;
     }
     return 1;
 }
@@ -336,13 +307,9 @@ static int visit_programs(runtime_comp_t* s, comp_state_work_t* w, int withdraw)
         if (!(s->owner.idx.f_state_mask[c] & 1u))
             return 0;
         for (state = 0u; state < 32u; ++state)
-            if (s->owner.idx.f_state_mask[c] & (UINT32_C(1) << state)) {
+            if (s->owner.idx.f_state_mask[c] & (UINT32_C(1) << state))
                 if (!map_f(s, c, state, w, 0) || !inspect(s, withdraw))
                     return 0;
-                if ((s->owner.idx.f_exit_mask[c] & (UINT32_C(1) << state)) &&
-                    (!map_f_phase(s, c, state, 1, w, 0) || !inspect(s, withdraw)))
-                    return 0;
-            }
         for (set = 0u; set < s->catalog.set_cnt[c]; ++set) {
             uint32_t selector, cnt;
             if (!po_fx_catalog_resolve_set(&s->catalog, c, set, &selector, &cnt))
@@ -386,7 +353,7 @@ static int establish(runtime_comp_t* s, comp_state_work_t* w)
                 continue;
             set = a->u.pstate_adjust.fields[0];
             state = a->u.pstate_adjust.fields[1];
-            if (set >= 32u || state >= AEOB_MAX_PSTATES)
+            if (set >= 32u || state >= 32u || (selection.used_sets & (UINT32_C(1) << set)))
                 return 0;
             selection.used_sets |= UINT32_C(1) << set;
             s->owner.sets[c][set].state_known = 1u;
@@ -448,9 +415,9 @@ power_result_t runtime_comp_f(runtime_comp_t* s, uint32_t comp, uint32_t state,
     if (!live(s) || !s->dev_in_d0 || !w || !trace || comp >= s->components)
         return POWER_UNSUPPORTED;
     repeated = s->owner.comp[comp].state_known && s->owner.comp[comp].current_d_state == state;
+    if (!map_f(s, comp, state, w, repeated))
+        return POWER_UNSUPPORTED;
     if (repeated) {
-        if (!map_f(s, comp, state, w, 1))
-            return POWER_UNSUPPORTED;
         if (!enter(s))
             return POWER_UNSUPPORTED;
         ok = verify_state(s, &s->expected);
@@ -463,45 +430,6 @@ power_result_t runtime_comp_f(runtime_comp_t* s, uint32_t comp, uint32_t state,
         }
         return (trace->result = POWER_OK);
     }
-    if (s->owner.comp[comp].state_known) {
-        uint32_t old_state = s->owner.comp[comp].current_d_state;
-        if (old_state < 32u && (s->owner.idx.f_exit_mask[comp] & (UINT32_C(1) << old_state))) {
-            uint32_t i, r_cnt = 0u, r_sets[32], r_states[32];
-            int want_restore = 0;
-            power_result_t r;
-            if (!map_f_phase(s, comp, old_state, 1, w, 0))
-                return POWER_UNSUPPORTED;
-            for (i = 0u; i < w->f_state.action_cnt; ++i)
-                if (w->f_state.actions[i].kind == POWER_PSTATE_RESTORE) {
-                    want_restore = 1;
-                    break;
-                }
-            r = comp_owner_execute_f_exit(&s->owner, s->desc, s->bytes, comp, old_state,
-                                          &s->dev_envelope, &s->adapter, s->epoch, w, trace);
-            if (r != POWER_OK)
-                return r;
-            if (want_restore && s->owner.saved_pstate_mask[comp]) {
-                for (i = 0u; i < 32u; ++i)
-                    if (s->owner.saved_pstate_mask[comp] & (UINT32_C(1) << i)) {
-                        r_sets[r_cnt] = i;
-                        r_states[r_cnt] = s->owner.saved_pstate[comp][i];
-                        ++r_cnt;
-                    }
-                if (r_cnt) {
-                    if (!map_p_raw(s, comp, r_sets, r_states, r_cnt, w))
-                        return POWER_UNSUPPORTED;
-                    r = comp_owner_execute_p_states(&s->owner, s->desc, s->bytes, comp, r_sets,
-                                                    r_states, r_cnt, &s->dev_envelope, &s->adapter,
-                                                    s->epoch, w, trace);
-                    if (r != POWER_OK)
-                        return r;
-                }
-                s->owner.saved_pstate_mask[comp] = 0u;
-            }
-        }
-    }
-    if (!map_f(s, comp, state, w, 0))
-        return POWER_UNSUPPORTED;
     return po_fx_endpoint_execute_f_state(&s->endpoint, s->epoch, comp, state, w, trace);
 }
 
@@ -548,8 +476,7 @@ int runtime_comp_dx(runtime_comp_t* s, uint32_t target, comp_state_work_t* w)
         const power_dev_t* actual = &s->owner.comp[c];
         if (!actual->state_known || actual->quarantined ||
             !map_f(s, c, actual->current_d_state, w, 1) ||
-            (target == 3u && (s->owner.idx.f_state_mask[c] & 2u) &&
-             actual->current_d_state == 0u &&
+            (target == 3u && (s->owner.idx.f_state_mask[c] & 2u) && actual->current_d_state != 1u &&
              (s->expected.action_cnt || s->catalog.set_cnt[c])) ||
             !enter(s))
             return 0;
@@ -579,8 +506,7 @@ int runtime_comp_close(runtime_comp_t* s, comp_state_work_t* w)
     for (c = 0u; c < s->components; ++c) {
         if (!(s->owner.idx.f_state_mask[c] & 2u))
             continue;
-        if (s->owner.comp[c].state_known &&
-            (s->owner.comp[c].current_d_state == 1u || s->owner.comp[c].current_d_state == 2u))
+        if (s->owner.comp[c].state_known && s->owner.comp[c].current_d_state == 1u)
             continue;
         if (!s->owner.comp[c].state_known || !map_f(s, c, 1u, w, 0) ||
             comp_owner_execute_f_state(&s->owner, s->desc, s->bytes, c, 1u, &s->dev_envelope,

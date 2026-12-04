@@ -50,13 +50,13 @@ static power_result_t d_state_components(comp_state_owner_t* o, const void* desc
         uint32_t owners = 0u;
         if (a->kind != POWER_PSTATE_ADJUST)
             continue;
-        if (a->u.pstate_adjust.fields[0] >= 32u || a->u.pstate_adjust.fields[1] >= AEOB_MAX_PSTATES)
+        if (a->u.pstate_adjust.fields[0] >= 32u || a->u.pstate_adjust.fields[1] >= 32u)
             return POWER_INVALID_PROGRAM;
         for (c = 0u; c < 32u; ++c)
             if ((o->comp_mask & (UINT32_C(1) << c)) &&
                 (o->idx.p_state_set_mask[c] & (UINT32_C(1) << a->u.pstate_adjust.fields[0])) &&
-                AEOB_PSTATE_TEST(o->idx.p_state_mask[c][a->u.pstate_adjust.fields[0]],
-                                 a->u.pstate_adjust.fields[1]))
+                (o->idx.p_state_mask[c][a->u.pstate_adjust.fields[0]] &
+                 (UINT32_C(1) << a->u.pstate_adjust.fields[1])))
                 ++owners;
         if (owners != 1u)
             return POWER_INVALID_PROGRAM;
@@ -118,7 +118,7 @@ int comp_owner_verify_f_state(comp_state_owner_t* o, const void* desc, size_t by
                               comp_state_work_t* work)
 {
     power_pstate_selection_t selection;
-    uint32_t i, j, count = 0u, used = 0u, final_target[32] = {0};
+    uint32_t i, count = 0u, used = 0u;
     int ok;
     if (!o || !o->bound || o->quarantined || !epoch || o->owner_epoch != epoch || !desc || !work ||
         comp >= 32u || !(o->comp_mask & (UINT32_C(1) << comp)) || state >= 32u ||
@@ -131,33 +131,20 @@ int comp_owner_verify_f_state(comp_state_owner_t* o, const void* desc, size_t by
     for (i = 0u; i < work->f_state.action_cnt; ++i) {
         const power_action_t* a = &work->f_state.actions[i];
         uint32_t set, target;
-        int dup = 0;
         if (a->kind != POWER_PSTATE_ADJUST)
             continue;
         set = a->u.pstate_adjust.fields[0];
         target = a->u.pstate_adjust.fields[1];
-        if (set >= 32u || target >= AEOB_MAX_PSTATES)
+        if (set >= 32u || target >= 32u || (used & (UINT32_C(1) << set)) ||
+            !o->sets[comp][set].state_known || o->sets[comp][set].quarantined ||
+            o->sets[comp][set].current_d_state != target || count == 32u ||
+            program_idx_compile(&o->idx, desc, bytes, PROGRAM_P_STATE, comp, set, target, NULL,
+                                &work->p_states[count]) != POWER_OK)
             return 0;
         used |= UINT32_C(1) << set;
-        final_target[set] = target;
-        for (j = 0u; j < count; ++j)
-            if (work->p_states[j].set == set && work->p_states[j].state == target) {
-                dup = 1;
-                break;
-            }
-        if (dup)
-            continue;
-        if (count == 32u || program_idx_compile(&o->idx, desc, bytes, PROGRAM_P_STATE, comp, set,
-                                                target, NULL, &work->p_states[count]) != POWER_OK)
-            return 0;
         work->program_refs[count] = &work->p_states[count];
         ++count;
     }
-    for (i = 0u; i < 32u; ++i)
-        if ((used & (UINT32_C(1) << i)) &&
-            (!o->sets[comp][i].state_known || o->sets[comp][i].quarantined ||
-             o->sets[comp][i].current_d_state != final_target[i]))
-            return 0;
     if (power_expand_comp_f_state(&work->f_state, comp, work->program_refs, count, 32u,
                                   &work->expanded, &selection) != POWER_OK ||
         !backend->lock(backend->ctx))
@@ -223,45 +210,34 @@ power_result_t comp_owner_execute_d_state(comp_state_owner_t* o, const void* des
     return (trace->result = POWER_OK);
 }
 
-static power_result_t comp_owner_run_f_program(comp_state_owner_t* o, const void* desc,
-                                               size_t bytes, uint32_t comp, const power_dev_t* dev,
-                                               const power_backend_t* backend,
-                                               comp_state_work_t* work, power_execution_t* trace)
+power_result_t comp_owner_execute_f_state(comp_state_owner_t* o, const void* desc, size_t bytes,
+                                          uint32_t comp, uint32_t state, const power_dev_t* dev,
+                                          const power_backend_t* backend, uint64_t epoch,
+                                          comp_state_work_t* work, power_execution_t* trace)
 {
     power_result_t r;
-    uint32_t i, j, n = 0u, saved_sets = 0u;
-    uint8_t saved_vals[32] = {0};
-    int saw_save = 0;
+    uint32_t i, n = 0u, used = 0u;
+    if (!trace)
+        return POWER_BAD_INPUT;
+    if (!ready(o, dev, backend, epoch, comp) || !work || !desc || state >= 32u ||
+        !(o->idx.f_state_mask[comp] & (UINT32_C(1) << state)))
+        return refuse(trace, POWER_UNSUPPORTED);
+    r = program_idx_compile(&o->idx, desc, bytes, PROGRAM_F_STATE, comp, 0u, state, &work->f_state,
+                            NULL);
+    if (r != POWER_OK)
+        return refuse(trace, r);
     for (i = 0u; i < work->f_state.action_cnt; ++i) {
         const power_action_t* a = &work->f_state.actions[i];
         uint32_t set, pstate;
-        int dup = 0;
-        if (a->kind == POWER_PSTATE_SAVE) {
-            saw_save = 1;
-            continue;
-        }
         if (a->kind != POWER_PSTATE_ADJUST)
             continue;
         set = a->u.pstate_adjust.fields[0];
         pstate = a->u.pstate_adjust.fields[1];
-        if (set >= 32u || pstate >= AEOB_MAX_PSTATES ||
+        if (set >= 32u || pstate >= 32u || (used & (UINT32_C(1) << set)) ||
             !(o->idx.p_state_set_mask[comp] & (UINT32_C(1) << set)) ||
-            !AEOB_PSTATE_TEST(o->idx.p_state_mask[comp][set], pstate))
+            !(o->idx.p_state_mask[comp][set] & (UINT32_C(1) << pstate)) || n >= 32u)
             return refuse(trace, POWER_INVALID_PROGRAM);
-        if (saw_save && !(saved_sets & (UINT32_C(1) << set)) && o->sets[comp][set].state_known &&
-            !o->sets[comp][set].quarantined) {
-            saved_sets |= UINT32_C(1) << set;
-            saved_vals[set] = (uint8_t)o->sets[comp][set].current_d_state;
-        }
-        for (j = 0u; j < n; ++j)
-            if (work->p_states[j].set == set && work->p_states[j].state == pstate) {
-                dup = 1;
-                break;
-            }
-        if (dup)
-            continue;
-        if (n >= 32u)
-            return refuse(trace, POWER_INVALID_PROGRAM);
+        used |= UINT32_C(1) << set;
         r = program_idx_compile(&o->idx, desc, bytes, PROGRAM_P_STATE, comp, set, pstate, NULL,
                                 &work->p_states[n]);
         if (r != POWER_OK)
@@ -279,48 +255,9 @@ static power_result_t comp_owner_run_f_program(comp_state_owner_t* o, const void
     } else {
         r = power_execute_f_state(&work->f_state, &o->comp[comp], backend, trace, &work->scratch);
     }
-    if (r == POWER_OK && saw_save) {
-        o->saved_pstate_mask[comp] = saved_sets;
-        memcpy(o->saved_pstate[comp], saved_vals, sizeof(saved_vals));
-    }
     if (r == POWER_ROLLBACK_FAILED || o->comp[comp].quarantined)
         o->quarantined = 1u;
     return r;
-}
-
-power_result_t comp_owner_execute_f_state(comp_state_owner_t* o, const void* desc, size_t bytes,
-                                          uint32_t comp, uint32_t state, const power_dev_t* dev,
-                                          const power_backend_t* backend, uint64_t epoch,
-                                          comp_state_work_t* work, power_execution_t* trace)
-{
-    power_result_t r;
-    if (!trace)
-        return POWER_BAD_INPUT;
-    if (!ready(o, dev, backend, epoch, comp) || !work || !desc || state >= 32u ||
-        !(o->idx.f_state_mask[comp] & (UINT32_C(1) << state)))
-        return refuse(trace, POWER_UNSUPPORTED);
-    r = program_idx_compile(&o->idx, desc, bytes, PROGRAM_F_STATE, comp, 0u, state, &work->f_state,
-                            NULL);
-    if (r != POWER_OK)
-        return refuse(trace, r);
-    return comp_owner_run_f_program(o, desc, bytes, comp, dev, backend, work, trace);
-}
-
-power_result_t comp_owner_execute_f_exit(comp_state_owner_t* o, const void* desc, size_t bytes,
-                                         uint32_t comp, uint32_t state, const power_dev_t* dev,
-                                         const power_backend_t* backend, uint64_t epoch,
-                                         comp_state_work_t* work, power_execution_t* trace)
-{
-    power_result_t r;
-    if (!trace)
-        return POWER_BAD_INPUT;
-    if (!ready(o, dev, backend, epoch, comp) || !work || !desc || state >= 32u ||
-        !(o->idx.f_exit_mask[comp] & (UINT32_C(1) << state)))
-        return refuse(trace, POWER_UNSUPPORTED);
-    r = program_idx_compile_f_exit(&o->idx, desc, bytes, comp, state, &work->f_state);
-    if (r != POWER_OK)
-        return refuse(trace, r);
-    return comp_owner_run_f_program(o, desc, bytes, comp, dev, backend, work, trace);
 }
 
 power_result_t comp_owner_execute_p_states(comp_state_owner_t* o, const void* desc, size_t bytes,
@@ -340,9 +277,9 @@ power_result_t comp_owner_execute_p_states(comp_state_owner_t* o, const void* de
         return refuse(trace, POWER_UNSUPPORTED);
     for (i = 0u; i < cnt; ++i) {
         uint32_t set = sets[i], st = states[i];
-        if (set >= 32u || st >= AEOB_MAX_PSTATES || (mask & (UINT32_C(1) << set)) ||
+        if (set >= 32u || st >= 32u || (mask & (UINT32_C(1) << set)) ||
             !(o->idx.p_state_set_mask[comp] & (UINT32_C(1) << set)) ||
-            !AEOB_PSTATE_TEST(o->idx.p_state_mask[comp][set], st))
+            !(o->idx.p_state_mask[comp][set] & (UINT32_C(1) << st)))
             return refuse(trace, POWER_INVALID_PROGRAM);
         mask |= UINT32_C(1) << set;
         r = program_idx_compile(&o->idx, desc, bytes, PROGRAM_P_STATE, comp, set, st, NULL,

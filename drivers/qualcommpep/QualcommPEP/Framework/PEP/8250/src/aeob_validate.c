@@ -254,38 +254,6 @@ static int validate_action(const aeob_action_t* a, void* ctx)
         ++v->delay_cnt;
         return 1;
     }
-    if (same(a->kind, "PMICWLED")) {
-        char method[128];
-        uint64_t f0, f1;
-        if (!next(a->arguments, a->argument_bytes, &pos, &p) ||
-            !is_string(&p, method, sizeof(method)) ||
-            !same(method, "IOCTL_PM_WLED_MODULE_ENABLE"))
-            goto malformed;
-        if (!next(a->arguments, a->argument_bytes, &pos, &p) || !is_integer(&p))
-            goto malformed;
-        f0 = int_value(&p);
-        if (f0 > UINT32_MAX)
-            goto malformed;
-        if (!next(a->arguments, a->argument_bytes, &pos, &p) || !is_integer(&p))
-            goto malformed;
-        f1 = int_value(&p);
-        if (f1 > 1u || pos != a->argument_bytes)
-            goto malformed;
-        ++v->pmic_wled_cnt;
-        return 1;
-    }
-    if (same(a->kind, "PSTATE_SAVE")) {
-        if (a->argument_bytes != 0u)
-            goto malformed;
-        ++v->pstate_save_cnt;
-        return 1;
-    }
-    if (same(a->kind, "PSTATE_RESTORE")) {
-        if (a->argument_bytes != 0u)
-            goto malformed;
-        ++v->pstate_restore_cnt;
-        return 1;
-    }
     v->failure = AEO_B_RES_UNKNOWN_KIND;
     return 0;
 malformed:
@@ -333,8 +301,8 @@ aeob_status_t aeo_b_validate_molokai_comp_f_state(const void* buf, size_t avail_
     if (!result)
         return AEO_B_INVALID;
     memset(result, 0, sizeof(*result));
-    return aeo_b_visit_comp_f_state_phase(buf, avail_bytes, acpi_path, comp, fstate, 2,
-                                          validate_resource_action, result, &cnt);
+    return aeo_b_visit_comp_f_state(buf, avail_bytes, acpi_path, comp, fstate, validate_resource_action,
+                                    result, &cnt);
 }
 
 aeob_status_t aeo_b_validate_molokai_comp_p_state(const void* buf, size_t avail_bytes,

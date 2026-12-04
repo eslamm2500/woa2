@@ -12,9 +12,7 @@ typedef enum clock_opcode_kind {
     CLOCK_OP_ENABLE = 1,
     CLOCK_OP_DISABLE = 2,
     CLOCK_OP_ENABLE_SET_FREQ = 8,
-    CLOCK_OP_CFG = 9,
-    CLOCK_OP_RESET_ASSERT = 14,
-    CLOCK_OP_RESET_DEASSERT = 15
+    CLOCK_OP_CFG = 9
 } clock_opcode_kind_t;
 
 typedef struct clock_opcode {

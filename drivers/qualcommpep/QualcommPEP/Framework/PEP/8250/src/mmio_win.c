@@ -83,6 +83,16 @@ static VOID map_gpucc_vote(mmio_t* mmio)
     NTSTATUS status;
     if (!window)
         return;
+#if defined(PEP_TARGET_8250)
+    /* Never read GPUCC (0x03D91004) while gcc_gpu_cfg_ahb_clk (0x71004) is gated. */
+    if (!mmio_read32(&mmio->gcc, 0x71004u, &a) || a == MAXULONG || !(a & CBCR_CLK_ENABLE) ||
+        (a & 0x80000000u)) {
+        TraceEvents(TRACE_LEVEL_WARNING, TRACE_CLOCK,
+                    "clock: GPUCC skipped because gcc_gpu_cfg_ahb_clk is off (0x71004=%08lX)", a);
+        return;
+    }
+    a = 0u;
+#endif
     status = map_one(&mmio->gpucc, window->physical, window->bytes, PAGE_READWRITE | PAGE_NOCACHE);
     /* Verify gpu_cc_cxo_aon_clk CBCR (0x1004) stability on SM8250 GPUCC. */
     if (NT_SUCCESS(status) &&
@@ -140,6 +150,27 @@ NTSTATUS mmio_d0_map_peripherals(_Inout_ mmio_t* mmio)
     }
     TraceEvents(TRACE_LEVEL_INFORMATION, TRACE_RESOURCE,
                 "mmio: GCC/TLMM mapped GPLL0=%08lX GPIO52=%08lX attestation=pending", gcc_a, pin_a);
+#if defined(PEP_TARGET_8250)
+    /* Ensure gcc_gpu_gpll0_clk_src (bit 15), gcc_gpu_gpll0_div_clk_src (bit 16), and
+     * gcc_gpu_cfg_ahb_clk (0x71004) are enabled BEFORE map_gpucc_vote() reads GPUCC 0x1004. */
+    {
+        ULONG v0 = 0, ahb = 0, t;
+        if (mmio_read32(&mmio->gcc, 0x52000u, &v0)) {
+            (void)mmio_write32(&mmio->gcc, 0x52000u, v0 | (1u << 15) | (1u << 16));
+            (void)mmio_read32(&mmio->gcc, 0x52000u, &v0);
+        }
+        if (mmio_read32(&mmio->gcc, 0x71004u, &ahb) && ahb != MAXULONG) {
+            if (!(ahb & CBCR_CLK_ENABLE)) {
+                (void)mmio_write32(&mmio->gcc, 0x71004u, ahb | CBCR_CLK_ENABLE);
+            }
+            for (t = 0u; t < 200u; ++t) {
+                if (!mmio_read32(&mmio->gcc, 0x71004u, &ahb) || !(ahb & 0x80000000u))
+                    break;
+                KeStallExecutionProcessor(1);
+            }
+        }
+    }
+#endif
     map_gpucc_vote(mmio);
 #if defined(PEP_TARGET_8250)
     /* SM8250: QUP wrapper common clocks (m_ahb, s_ahb, core, core_2x for wrap0/1/2) are never
@@ -156,15 +187,6 @@ NTSTATUS mmio_d0_map_peripherals(_Inout_ mmio_t* mmio)
             (void)mmio_write32(&mmio->gcc, 0x52010u, v10 | m10);
             (void)mmio_read32(&mmio->gcc, 0x52008u, &v8);
             (void)mmio_read32(&mmio->gcc, 0x52010u, &v10);
-        }
-        /* Ensure gcc_gpu_gpll0_clk_src (bit 15) and gcc_gpu_gpll0_div_clk_src (bit 16) are
-         * enabled in GCC_APCS_CLOCK_BRANCH_ENA_VOTE (0x52000) for GPUCC GMU RCG switching. */
-        {
-            ULONG v0 = 0;
-            if (mmio_read32(&mmio->gcc, 0x52000u, &v0)) {
-                (void)mmio_write32(&mmio->gcc, 0x52000u, v0 | (1u << 15) | (1u << 16));
-                (void)mmio_read32(&mmio->gcc, 0x52000u, &v0);
-            }
         }
         DbgPrintEx(DPFLTR_IHVDRIVER_ID, DPFLTR_INFO_LEVEL, "qcpep: QUP votes 52008=%08lX 52010=%08lX\n", v8, v10);
         TraceEvents(TRACE_LEVEL_WARNING, TRACE_CLOCK, "clock: QUP wrapper votes 52008=%08lX 52010=%08lX",
@@ -204,9 +226,19 @@ NTSTATUS mmio_d0_map_peripherals(_Inout_ mmio_t* mmio)
     }
     {
         const clock_window_t* window = clock_window_get(CLOCK_CTL_VIDEOCC);
-        NTSTATUS video = window ? map_one(&mmio->videocc, window->physical, window->bytes,
-                                          PAGE_READWRITE | PAGE_NOCACHE)
-                                : STATUS_NOT_FOUND;
+        NTSTATUS video = STATUS_NOT_FOUND;
+#if defined(PEP_TARGET_8250)
+        /* Guard VIDEOCC (0x0ABF0EEC) against unclocked AXI SError when gcc_video_ahb_clk (0xB004) is off. */
+        ULONG vahb = 0u;
+        if (!mmio_read32(&mmio->gcc, 0xB004u, &vahb) || vahb == MAXULONG ||
+            !(vahb & CBCR_CLK_ENABLE) || (vahb & 0x80000000u)) {
+            video = STATUS_DEVICE_NOT_READY;
+        } else
+#endif
+        if (window) {
+            video = map_one(&mmio->videocc, window->physical, window->bytes,
+                            PAGE_READWRITE | PAGE_NOCACHE);
+        }
         if (NT_SUCCESS(video)) {
             ULONG a = 0u, b = 0u;
             if (!mmio_read32(&mmio->videocc, 0xEECu, &a) ||

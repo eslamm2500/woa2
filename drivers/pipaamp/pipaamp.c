@@ -2001,19 +2001,8 @@ NTSTATUS PipaAmpDeviceAdd(WDFDRIVER drv, PWDFDEVICE_INIT init)
     }
 
     {
-        WDF_INTERRUPT_CONFIG ic;
-        WDF_INTERRUPT_CONFIG_INIT(&ic, PipaAmpEvtInterruptIsr, NULL);
-        ic.AutomaticSerialization = FALSE;
-        ic.PassiveHandling = TRUE;
-        ic.EvtInterruptWorkItem = PipaAmpEvtInterruptWorkItem;
-        st = WdfInterruptCreate(dev, &ic, WDF_NO_OBJECT_ATTRIBUTES, &c->interrupt);
-        if (!NT_SUCCESS(st)) {
-            ic.PassiveHandling = FALSE;
-            st = WdfInterruptCreate(dev, &ic, WDF_NO_OBJECT_ATTRIBUTES, &c->interrupt);
-        }
-        if (!NT_SUCCESS(st)) {
-            LOG("UID=%lu DeviceAdd WdfInterruptCreate failed st=0x%08lX", c->status.Uid, (ULONG)st);
-        }
+        /* WdfInterruptCreate is deferred to PipaAmpPrepareHardware (explicit raw/translated, opt-in via EnableGpioIrq):
+         * a DeviceAdd-time create auto-binds the qcgpio GpioInt and fails power-up with 0xC000009E. */
     }
 
     return STATUS_SUCCESS;
@@ -2113,9 +2102,28 @@ NTSTATUS PipaAmpPrepareHardware(WDFDEVICE dev, WDFCMRESLIST raw, WDFCMRESLIST xl
     }
 
     if (irqXl != NULL && irqRaw != NULL) {
-        if (c->interrupt != NULL) {
+        ULONG enableGpioIrq = PipaAmpQueryRegDwordWithFallback(dev, L"EnableGpioIrq", 0u);
+        if (enableGpioIrq == 0u) {
+            LOG("UID=%lu GpioInt skipped by default (EnableGpioIrq=0); irqConnected=FALSE", c->status.Uid);
+        } else if (c->interrupt != NULL) {
             c->irqConnected = TRUE;
             LOG("UID=%lu bound IRQ vec=0x%lX", c->status.Uid, irqXl->u.Interrupt.Vector);
+        } else {
+            WDF_INTERRUPT_CONFIG ic;
+            WDF_INTERRUPT_CONFIG_INIT(&ic, PipaAmpEvtInterruptIsr, NULL);
+            ic.InterruptRaw = irqRaw;
+            ic.InterruptTranslated = irqXl;
+            ic.AutomaticSerialization = FALSE;
+            ic.PassiveHandling = TRUE;
+            ic.EvtInterruptWorkItem = PipaAmpEvtInterruptWorkItem;
+            st = WdfInterruptCreate(dev, &ic, WDF_NO_OBJECT_ATTRIBUTES, &c->interrupt);
+            if (NT_SUCCESS(st)) {
+                c->irqConnected = TRUE;
+                LOG("UID=%lu connected IRQ vec=0x%lX", c->status.Uid, irqXl->u.Interrupt.Vector);
+            } else {
+                c->interrupt = NULL;
+                LOG("UID=%lu WdfInterruptCreate failed st=0x%08lX", c->status.Uid, (ULONG)st);
+            }
         }
     } else {
         c->irqConnected = FALSE;

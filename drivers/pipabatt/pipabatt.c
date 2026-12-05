@@ -1166,21 +1166,8 @@ NTSTATUS PipaBattDeviceAdd(WDFDRIVER drv, PWDFDEVICE_INIT init)
         LOG("WdfDeviceCreateDeviceInterface failed st=0x%08X", st);
     }
 
-    {
-        WDF_INTERRUPT_CONFIG ic;
-        WDF_INTERRUPT_CONFIG_INIT(&ic, PipaBattEvtInterruptIsr, NULL);
-        ic.AutomaticSerialization = FALSE;
-        ic.PassiveHandling = TRUE;
-        ic.EvtInterruptWorkItem = PipaBattEvtInterruptWorkItem;
-        st = WdfInterruptCreate(dev, &ic, WDF_NO_OBJECT_ATTRIBUTES, &c->interrupt);
-        if (!NT_SUCCESS(st)) {
-            ic.PassiveHandling = FALSE;
-            st = WdfInterruptCreate(dev, &ic, WDF_NO_OBJECT_ATTRIBUTES, &c->interrupt);
-        }
-        if (!NT_SUCCESS(st)) {
-            LOG("DeviceAdd WdfInterruptCreate failed st=0x%08X; timer polling fallback", st);
-        }
-    }
+    /* WdfInterruptCreate is deferred to PipaBattPrepare (explicit raw/translated, opt-in via EnableGpioIrq):
+     * a DeviceAdd-time create auto-binds the GPIO 68 GpioInt and fails power-up with 0xC000009E. */
 
     return STATUS_SUCCESS;
 }
@@ -1246,9 +1233,28 @@ NTSTATUS PipaBattPrepare(WDFDEVICE dev, WDFCMRESLIST raw, WDFCMRESLIST xl)
     }
 
     if (irqXl != NULL && irqRaw != NULL) {
-        if (c->interrupt != NULL) {
+        ULONG enableGpioIrq = PipaBattQueryRegDwordWithFallback(dev, L"EnableGpioIrq", 0u, FALSE);
+        if (enableGpioIrq == 0u) {
+            LOG("GpioInt disabled by default (EnableGpioIrq=0); using timer polling mode");
+        } else if (c->interrupt != NULL) {
             c->irqConnected = TRUE;
             LOG("bound optional IRQ (vec=0x%lX)", irqXl->u.Interrupt.Vector);
+        } else {
+            WDF_INTERRUPT_CONFIG ic;
+            WDF_INTERRUPT_CONFIG_INIT(&ic, PipaBattEvtInterruptIsr, NULL);
+            ic.InterruptRaw = irqRaw;
+            ic.InterruptTranslated = irqXl;
+            ic.AutomaticSerialization = FALSE;
+            ic.PassiveHandling = TRUE;
+            ic.EvtInterruptWorkItem = PipaBattEvtInterruptWorkItem;
+            st = WdfInterruptCreate(dev, &ic, WDF_NO_OBJECT_ATTRIBUTES, &c->interrupt);
+            if (NT_SUCCESS(st)) {
+                c->irqConnected = TRUE;
+                LOG("connected optional IRQ (vec=0x%lX)", irqXl->u.Interrupt.Vector);
+            } else {
+                c->interrupt = NULL;
+                LOG("WdfInterruptCreate failed st=0x%08X; using timer polling fallback", st);
+            }
         }
     } else {
         c->irqConnected = FALSE;

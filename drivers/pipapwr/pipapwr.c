@@ -1539,6 +1539,7 @@ NTSTATUS DriverEntry(PDRIVER_OBJECT drv, PUNICODE_STRING path)
             ZwClose(th);
         }
     }
+    SmmuMapPcie();   /* StartType=0: map APPS SMMU SIDs 0x1C00/0x1C01 before pci.sys starts qcwlan */
     WDF_DRIVER_CONFIG_INIT(&cfg, PwrDeviceAdd);
     cfg.EvtDriverUnload = PwrDriverUnload;
     return WdfDriverCreate(drv, path, WDF_NO_OBJECT_ATTRIBUTES, &cfg, WDF_NO_HANDLE);

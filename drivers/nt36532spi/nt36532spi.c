@@ -370,7 +370,7 @@ static NTSTATUS WriteSram(_In_ PDEV_CTX c, _In_ const UCHAR *fw, _In_ ULONG sram
 
 static VOID DelayMs(_In_ ULONG ms)
 {
-    if (KeGetCurrentIrql() == PASSIVE_LEVEL) {
+    if (KeGetCurrentIrql() == PASSIVE_LEVEL && IoGetRemainingStackSize() >= 6144u) {
         LARGE_INTEGER d;
         d.QuadPart = -10000LL * (LONGLONG)ms;
         KeDelayExecutionThread(KernelMode, FALSE, &d);
@@ -1194,22 +1194,6 @@ NTSTATUS NtDeviceAdd(WDFDRIVER drv, PWDFDEVICE_INIT init)
     ta.ExecutionLevel = WdfExecutionLevelPassive;
     st = WdfTimerCreate(&tc, &ta, &c->poll);
     if (!NT_SUCCESS(st)) LOG("poll timer create failed %08X", st);
-
-    {
-        WDF_INTERRUPT_CONFIG ic;
-        WDF_INTERRUPT_CONFIG_INIT(&ic, NtIrqIsr, NULL);
-        ic.AutomaticSerialization = FALSE;
-        ic.PassiveHandling = TRUE;
-        ic.EvtInterruptWorkItem = NtIrqWorkItem;
-        st = WdfInterruptCreate(dev, &ic, WDF_NO_OBJECT_ATTRIBUTES, &c->irq);
-        if (!NT_SUCCESS(st)) {
-            ic.PassiveHandling = FALSE;
-            st = WdfInterruptCreate(dev, &ic, WDF_NO_OBJECT_ATTRIBUTES, &c->irq);
-        }
-        if (!NT_SUCCESS(st)) {
-            LOG("NtDeviceAdd WdfInterruptCreate failed %08X; timer polling fallback", st);
-        }
-    }
     {
         WDF_IO_QUEUE_CONFIG qc; WDFQUEUE q;
         WDF_IO_QUEUE_CONFIG_INIT_DEFAULT_QUEUE(&qc, WdfIoQueueDispatchParallel);
@@ -1245,7 +1229,6 @@ NTSTATUS NtPrepare(WDFDEVICE dev, WDFCMRESLIST raw, WDFCMRESLIST xl)
     ULONG count;
     PCM_PARTIAL_RESOURCE_DESCRIPTOR irqRaw = NULL;
     PCM_PARTIAL_RESOURCE_DESCRIPTOR irqXl = NULL;
-    BOOLEAN firstIrqSkipped = FALSE;
     NTSTATUS st;
     PVOID cbHandle = NULL;
 
@@ -1266,7 +1249,6 @@ NTSTATUS NtPrepare(WDFDEVICE dev, WDFCMRESLIST raw, WDFCMRESLIST xl)
              * Polled GeniXfer raises SE4 IRQ bits; only bind a touch/GPIO interrupt resource. */
             if (rRaw != NULL && rRaw->u.Interrupt.Vector == QUP_SE4_GSIV &&
                 (r->Flags & CM_RESOURCE_INTERRUPT_LATCHED) == 0) {
-                firstIrqSkipped = TRUE;
                 LOG("skipping GENI SE4 IRQ raw=0x%lX xl=0x%lX; polled SPI mode stays active",
                     rRaw->u.Interrupt.Vector, r->u.Interrupt.Vector);
             } else {
@@ -1320,11 +1302,6 @@ NTSTATUS NtPrepare(WDFDEVICE dev, WDFCMRESLIST raw, WDFCMRESLIST xl)
     }
 
     if (irqXl != NULL && irqRaw != NULL && !c->forcePollOnly) {
-        if (firstIrqSkipped && c->irq != NULL) {
-            /* Legacy DSDT placed SE4 GSIV 0x27D before GPIO 39; rebind explicitly to GPIO 39 */
-            WdfObjectDelete(c->irq);
-            c->irq = NULL;
-        }
         if (c->irq == NULL) {
             WDF_INTERRUPT_CONFIG ic;
             WDF_INTERRUPT_CONFIG_INIT(&ic, NtIrqIsr, NULL);
@@ -1334,27 +1311,19 @@ NTSTATUS NtPrepare(WDFDEVICE dev, WDFCMRESLIST raw, WDFCMRESLIST xl)
             ic.PassiveHandling = TRUE;
             ic.EvtInterruptWorkItem = NtIrqWorkItem;
             st = WdfInterruptCreate(dev, &ic, WDF_NO_OBJECT_ATTRIBUTES, &c->irq);
-            if (!NT_SUCCESS(st)) {
-                ic.PassiveHandling = FALSE;
-                st = WdfInterruptCreate(dev, &ic, WDF_NO_OBJECT_ATTRIBUTES, &c->irq);
-            }
             if (NT_SUCCESS(st)) {
                 c->irqConnected = TRUE;
-                LOG("connected touch IRQ vec=0x%lX flags=0x%X",
+                LOG("connected touch IRQ vec=0x%lX flags=0x%X (passive=1)",
                     irqXl->u.Interrupt.Vector, (ULONG)irqXl->Flags);
             } else {
-                LOG("WdfInterruptCreate failed st=0x%08X; using timer polling", st);
+                c->irq = NULL;
+                c->irqConnected = FALSE;
+                LOG("WdfInterruptCreate(PassiveHandling=TRUE) failed st=0x%08X; using timer polling", st);
             }
         } else {
             c->irqConnected = TRUE;
-            LOG("bound DeviceAdd touch IRQ vec=0x%lX flags=0x%X",
-                irqXl->u.Interrupt.Vector, (ULONG)irqXl->Flags);
         }
     } else {
-        if (c->irq != NULL) {
-            WdfObjectDelete(c->irq);
-            c->irq = NULL;
-        }
         c->irqConnected = FALSE;
         if (irqXl == NULL) {
             LOG("no GPIO39 GpioInt in _CRS; using timer polling fallback");
@@ -1414,6 +1383,11 @@ NTSTATUS NtRelease(WDFDEVICE dev, WDFCMRESLIST xl)
     se = c->se;
     c->se = NULL;
     WdfWaitLockRelease(c->ioLock);
+
+    if (c->irq != NULL) {
+        WdfObjectDelete(c->irq);
+        c->irq = NULL;
+    }
 
     if (se != NULL) {
         MmUnmapIoSpace(se, c->seLen);

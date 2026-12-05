@@ -178,14 +178,17 @@ STATIC VOID PcieInit (VOID)
 
   /* 1. pins: PERST# asserted (low), CLKREQ# = pci_e0, WAKE# input pull-up */
   Tlmm (79, 0x1 | (0 << 2) | (0 << 6) | BIT9, 0);  /* gpio, pull-down, 2 mA, output low */
+  Tlmm (20, 0x1 | (0 << 2) | (0 << 6) | BIT9, 0);  /* WLAN_EN low: force clean PMU/SRAM discharge on warm reboot */
+  Tlmm (21, 0x1 | (0 << 2) | (0 << 6) | BIT9, 0);  /* BT_EN low: ensure QCA6390 PMU fully resets */
   Tlmm (80, 0x3 | (1 << 2), -1);                    /* pci_e0, pull-up */
   Tlmm (81, 0x3, -1);                               /* gpio input, pull-up */
+  gBS->Stall (100000);                              /* 100 ms discharge */
 
   /* Power up QCA6390 PMU and radio: BT_EN (gpio21) and WLAN_EN (gpio20) */
   Tlmm (21, 0x3 | (0 << 2) | (7 << 6) | BIT9, 1);  /* BT_EN: gpio, pull-up, 16 mA, output high */
   gBS->Stall (20000);                               /* 20 ms */
   Tlmm (20, 0x3 | (0 << 2) | (7 << 6) | BIT9, 1);  /* WLAN_EN: gpio, pull-up, 16 mA, output high */
-  gBS->Stall (20000);                               /* 20 ms */
+  gBS->Stall (50000);                               /* 50 ms rail/oscillator settle */
   DEBUG ((EFI_D_ERROR, "PcieInit: QCA6390 power-on (gpio20/21 high)\n"));
   mSt.Step = 1;
   STOP_IF (1);

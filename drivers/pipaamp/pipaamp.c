@@ -818,8 +818,9 @@ static VOID PipaAmpSaveTelemetryRegistry(_In_ WDFDEVICE dev, _In_ const PIPAAMP_
 }
 
 _IRQL_requires_max_(PASSIVE_LEVEL)
-static VOID PipaAmpSaveServiceStatusRegistry(_In_ ULONG activeProfile, _In_ ULONG profileCount)
+static VOID PipaAmpSaveServiceStatusRegistry(_In_ ULONG uid, _In_ ULONG activeProfile, _In_ ULONG profileCount)
 {
+    WCHAR keyBuf[128];
     UNICODE_STRING keyPath;
     UNICODE_STRING valName;
     OBJECT_ATTRIBUTES oa;
@@ -831,9 +832,14 @@ static VOID PipaAmpSaveServiceStatusRegistry(_In_ ULONG activeProfile, _In_ ULON
         return;
     }
 
-    RtlInitUnicodeString(
-        &keyPath,
-        L"\\Registry\\Machine\\SYSTEM\\CurrentControlSet\\Services\\pipaamp\\Status");
+    if (!NT_SUCCESS(RtlStringCchPrintfW(
+            keyBuf,
+            ARRAYSIZE(keyBuf),
+            L"\\Registry\\Machine\\SYSTEM\\CurrentControlSet\\Services\\pipaamp\\Status\\UID%lu",
+            uid))) {
+        return;
+    }
+    RtlInitUnicodeString(&keyPath, keyBuf);
     InitializeObjectAttributes(&oa, &keyPath, OBJ_KERNEL_HANDLE | OBJ_CASE_INSENSITIVE, NULL, NULL);
 
     st = ZwCreateKey(&hKey, KEY_WRITE, &oa, 0u, NULL, REG_OPTION_NON_VOLATILE, &disp);
@@ -1905,7 +1911,7 @@ static NTSTATUS PipaAmpInitializeHardware(_In_ PDEV_CTX c)
     }
 
     PipaAmpSaveTelemetryRegistry(c->device, &snap);
-    PipaAmpSaveServiceStatusRegistry(savedActiveProfile, savedProfileCount);
+    PipaAmpSaveServiceStatusRegistry(c->status.Uid, savedActiveProfile, savedProfileCount);
     LOG("init UID=%lu ch=%lu slot=%lu gpio=%lu addr=0x%02lX id=0x%04lX acf=%lu prof=%lu/%lu writes=%lu state=%lu vol=0x%03lX rec=%lu sysst=0x%04lX sysint=0x%04lX st=0x%08lX",
         snap.Uid, snap.Channel, snap.RxSlot, snap.ResetGpio, snap.I2cAddr,
         snap.ChipId, snap.AcfLoaded, savedActiveProfile, savedProfileCount, snap.AcfRegCount, snap.AmpState,
@@ -1992,6 +1998,22 @@ NTSTATUS PipaAmpDeviceAdd(WDFDRIVER drv, PWDFDEVICE_INIT init)
     st = WdfDeviceCreateDeviceInterface(dev, &PIPAAMP_GUID_DEVINTERFACE, NULL);
     if (!NT_SUCCESS(st)) {
         LOG("WdfDeviceCreateDeviceInterface failed st=0x%08lX", (ULONG)st);
+    }
+
+    {
+        WDF_INTERRUPT_CONFIG ic;
+        WDF_INTERRUPT_CONFIG_INIT(&ic, PipaAmpEvtInterruptIsr, NULL);
+        ic.AutomaticSerialization = FALSE;
+        ic.PassiveHandling = TRUE;
+        ic.EvtInterruptWorkItem = PipaAmpEvtInterruptWorkItem;
+        st = WdfInterruptCreate(dev, &ic, WDF_NO_OBJECT_ATTRIBUTES, &c->interrupt);
+        if (!NT_SUCCESS(st)) {
+            ic.PassiveHandling = FALSE;
+            st = WdfInterruptCreate(dev, &ic, WDF_NO_OBJECT_ATTRIBUTES, &c->interrupt);
+        }
+        if (!NT_SUCCESS(st)) {
+            LOG("UID=%lu DeviceAdd WdfInterruptCreate failed st=0x%08lX", c->status.Uid, (ULONG)st);
+        }
     }
 
     return STATUS_SUCCESS;
@@ -2091,28 +2113,12 @@ NTSTATUS PipaAmpPrepareHardware(WDFDEVICE dev, WDFCMRESLIST raw, WDFCMRESLIST xl
     }
 
     if (irqXl != NULL && irqRaw != NULL) {
-        if (c->interrupt == NULL) {
-            WDF_INTERRUPT_CONFIG ic;
-            WDF_INTERRUPT_CONFIG_INIT(&ic, PipaAmpEvtInterruptIsr, NULL);
-            ic.InterruptRaw = irqRaw;
-            ic.InterruptTranslated = irqXl;
-            ic.AutomaticSerialization = FALSE;
-            ic.PassiveHandling = TRUE;
-            ic.EvtInterruptWorkItem = PipaAmpEvtInterruptWorkItem;
-            st = WdfInterruptCreate(dev, &ic, WDF_NO_OBJECT_ATTRIBUTES, &c->interrupt);
-            if (!NT_SUCCESS(st)) {
-                ic.PassiveHandling = FALSE;
-                st = WdfInterruptCreate(dev, &ic, WDF_NO_OBJECT_ATTRIBUTES, &c->interrupt);
-            }
-            if (NT_SUCCESS(st)) {
-                c->irqConnected = TRUE;
-                LOG("UID=%lu connected IRQ vec=0x%lX", c->status.Uid, irqXl->u.Interrupt.Vector);
-            } else {
-                LOG("UID=%lu WdfInterruptCreate failed st=0x%08lX", c->status.Uid, (ULONG)st);
-            }
-        } else {
+        if (c->interrupt != NULL) {
             c->irqConnected = TRUE;
+            LOG("UID=%lu bound IRQ vec=0x%lX", c->status.Uid, irqXl->u.Interrupt.Vector);
         }
+    } else {
+        c->irqConnected = FALSE;
     }
 
     WdfWaitLockAcquire(c->lock, NULL);
@@ -2185,6 +2191,10 @@ BOOLEAN PipaAmpEvtInterruptIsr(WDFINTERRUPT Interrupt, ULONG MessageID)
     PDEV_CTX c = GetCtx(WdfInterruptGetDevice(Interrupt));
 
     UNREFERENCED_PARAMETER(MessageID);
+
+    if (!c->hwReady) {
+        return FALSE;
+    }
 
     (VOID)InterlockedIncrement(&c->irqCount);
     (VOID)WdfInterruptQueueWorkItemForIsr(Interrupt);
@@ -2269,7 +2279,7 @@ VOID PipaAmpEvtInterruptWorkItem(WDFINTERRUPT Interrupt, WDFOBJECT AssociatedObj
 
         if (rateLimited) {
             LOG("UID=%lu fault auto-recovery skipped (5s rate limit active)", snap.Uid);
-        } else if (doRecovery) {
+        } else if (doRecovery && c->hwReady) {
             recSt = PipaAmpInitializeHardware(c);
             LOG("UID=%lu fault auto-recovery #%lu completed st=0x%08lX",
                 snap.Uid, snap.FaultRecoveries, (ULONG)recSt);
@@ -2615,7 +2625,7 @@ VOID PipaAmpEvtIoDeviceControl(
 
         if (NT_SUCCESS(st)) {
             PipaAmpSaveTelemetryRegistry(dev, &snap);
-            PipaAmpSaveServiceStatusRegistry(profState.ActiveProfile, profState.ProfileCount);
+            PipaAmpSaveServiceStatusRegistry(c->status.Uid, profState.ActiveProfile, profState.ProfileCount);
             if (outputBufferLength >= sizeof(PIPAAMP_PROFILE_STATE)) {
                 if (NT_SUCCESS(WdfRequestRetrieveOutputBuffer(
                         request, sizeof(PIPAAMP_PROFILE_STATE), &outBuf, &outLen)) &&

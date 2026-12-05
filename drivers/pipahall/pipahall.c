@@ -386,7 +386,7 @@ BOOLEAN HallIrqIsr(WDFINTERRUPT Interrupt, ULONG MessageID)
     UNREFERENCED_PARAMETER(MessageID);
 
     if (InterlockedCompareExchange(&c->irqEnabled, 0, 0) == 0) {
-        return TRUE;
+        return FALSE;
     }
 
     (VOID)InterlockedIncrement(&c->irqCount);
@@ -540,30 +540,12 @@ NTSTATUS HallPrepareHardware(WDFDEVICE dev, WDFCMRESLIST raw, WDFCMRESLIST xl)
     }
 
     if (irqXl != NULL && irqRaw != NULL) {
-        if (c->irq == NULL) {
-            WDF_INTERRUPT_CONFIG ic;
-            WDF_INTERRUPT_CONFIG_INIT(&ic, HallIrqIsr, NULL);
-            ic.InterruptRaw = irqRaw;
-            ic.InterruptTranslated = irqXl;
-            ic.AutomaticSerialization = FALSE;
-            ic.PassiveHandling = TRUE;
-            ic.EvtInterruptWorkItem = HallIrqWorkItem;
-            st = WdfInterruptCreate(dev, &ic, WDF_NO_OBJECT_ATTRIBUTES, &c->irq);
-            if (!NT_SUCCESS(st)) {
-                ic.PassiveHandling = FALSE;
-                st = WdfInterruptCreate(dev, &ic, WDF_NO_OBJECT_ATTRIBUTES, &c->irq);
-            }
-            if (NT_SUCCESS(st)) {
-                c->irqConnected = TRUE;
-                LOG("connected Hall IRQ vec=0x%lX passive=%lu",
-                    irqXl->u.Interrupt.Vector, (ULONG)ic.PassiveHandling);
-            } else {
-                LOG("WdfInterruptCreate failed st=0x%08X", st);
-            }
-        } else {
+        if (c->irq != NULL) {
             c->irqConnected = TRUE;
+            LOG("bound Hall IRQ vec=0x%lX", irqXl->u.Interrupt.Vector);
         }
     } else {
+        c->irqConnected = FALSE;
         LOG("no GpioInt resource in _CRS");
     }
 
@@ -719,6 +701,22 @@ NTSTATUS HallDeviceAdd(WDFDRIVER drv, PWDFDEVICE_INIT init)
     if (!NT_SUCCESS(st)) {
         LOG("WdfDeviceCreateDeviceInterface(GUID_DEVICE_LID) failed st=0x%08X", st);
         return st;
+    }
+
+    {
+        WDF_INTERRUPT_CONFIG ic;
+        WDF_INTERRUPT_CONFIG_INIT(&ic, HallIrqIsr, NULL);
+        ic.AutomaticSerialization = FALSE;
+        ic.PassiveHandling = TRUE;
+        ic.EvtInterruptWorkItem = HallIrqWorkItem;
+        st = WdfInterruptCreate(dev, &ic, WDF_NO_OBJECT_ATTRIBUTES, &c->irq);
+        if (!NT_SUCCESS(st)) {
+            ic.PassiveHandling = FALSE;
+            st = WdfInterruptCreate(dev, &ic, WDF_NO_OBJECT_ATTRIBUTES, &c->irq);
+        }
+        if (!NT_SUCCESS(st)) {
+            LOG("HallDeviceAdd WdfInterruptCreate failed st=0x%08X", st);
+        }
     }
 
     return STATUS_SUCCESS;

@@ -11,7 +11,7 @@ DriverVer   = 11/21/2026,1.0.2.0
 PnpLockdown = 1
 
 [DestinationDirs]
-DefaultDestDir = 13
+DefaultDestDir = 12
 
 [SourceDisksNames]
 1 = %Disk%,,,""
@@ -46,9 +46,10 @@ AddService = pipapwr, 0x00000002, Pw_Svc
 [Pw_Svc]
 DisplayName   = %Desc%
 ServiceType   = 1
-StartType     = 3
+StartType     = 0
 ErrorControl  = 1
-ServiceBinary = %13%\pipapwr.sys
+ServiceBinary = %12%\pipapwr.sys
+LoadOrderGroup = System Bus Extender
 
 [Pw_Inst.NT.Wdf]
 KmdfService = pipapwr, Pw_Wdf

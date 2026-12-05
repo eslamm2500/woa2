@@ -368,13 +368,27 @@ static NTSTATUS WriteSram(_In_ PDEV_CTX c, _In_ const UCHAR *fw, _In_ ULONG sram
     return st;
 }
 
+static VOID DelayMs(_In_ ULONG ms)
+{
+    if (KeGetCurrentIrql() == PASSIVE_LEVEL) {
+        LARGE_INTEGER d;
+        d.QuadPart = -10000LL * (LONGLONG)ms;
+        KeDelayExecutionThread(KernelMode, FALSE, &d);
+    } else {
+        ULONG i;
+        for (i = 0; i < ms * 20u; i++) {
+            KeStallExecutionProcessor(50);
+        }
+    }
+}
+
 static NTSTATUS CheckResetState(_In_ PDEV_CTX c, _In_ UCHAR want, _In_ ULONG tries)
 {
     UCHAR b[6] = { 0 }; ULONG i;
     for (i = 0; i < tries; i++) {
         (VOID)NvtRead(c, EVENT_BUF_ADDR | EV_RESET_COMPLETE, b, 5);
         if (b[0] >= want && b[0] <= RESET_STATE_MAX) { LOG("reset state 0x%02X (want >= 0x%02X) after %lu", b[0], want, i); return STATUS_SUCCESS; }
-        KeStallExecutionProcessor(10000);
+        DelayMs(10);
     }
     LOG("reset state timeout: %02X %02X %02X %02X %02X (want 0x%02X)", b[0], b[1], b[2], b[3], b[4], want);
     return STATUS_IO_TIMEOUT;
@@ -393,7 +407,7 @@ static NTSTATUS Download(_In_ PDEV_CTX c, _In_reads_bytes_(fwsize) const UCHAR *
     for (tries = 0; tries < 3; tries++) {
         t0 = KeQueryPerformanceCounter(&f);
         (VOID)NvtWriteAddr(c, SWRST_N8_ADDR, 0x69);          /* bootloader reset */
-        KeStallExecutionProcessor(5000);
+        DelayMs(5);
         SetCrcBank(c, ILM_DES_ADDR, m[0].sram, ILM_LENGTH_ADDR, m[0].size, G_ILM_CHECKSUM_ADDR, m[0].crc);
         SetCrcBank(c, DLM_DES_ADDR, m[1].sram, DLM_LENGTH_ADDR, m[1].size, G_DLM_CHECKSUM_ADDR, m[1].crc);
         if (casc) (VOID)NvtWriteAddr(c, TX_AUTO_COPY_EN, 0x56); /* CHECK_TX_AUTO_COPY_EN */
@@ -401,7 +415,7 @@ static NTSTATUS Download(_In_ PDEV_CTX c, _In_reads_bytes_(fwsize) const UCHAR *
             if (m[i].size) st = WriteSram(c, fw, m[i].sram, m[i].size + 1, m[i].bin, scratch);
         if (!NT_SUCCESS(st)) { LOG("write firmware failed %08X", st); continue; }
         if (casc) {
-            for (i = 0; i < 200; i++) { (VOID)NvtRead(c, TX_AUTO_COPY_EN, b, 1); if (b[0] == 0) break; KeStallExecutionProcessor(1000); }
+            for (i = 0; i < 200; i++) { (VOID)NvtRead(c, TX_AUTO_COPY_EN, b, 1); if (b[0] == 0) break; DelayMs(1); }
             LOG("auto copy wait i=%lu val=%02X", i, b[0]);
         }
         /* nvt_fw_crc_enable + nvt_boot_ready */
@@ -409,7 +423,7 @@ static NTSTATUS Download(_In_ PDEV_CTX c, _In_reads_bytes_(fwsize) const UCHAR *
         b[0] = 0x00; (VOID)NvtWriteRaw(c, EV_RESET_COMPLETE, b, 1, scratch);
         b[0] = 0xAE; (VOID)NvtWriteRaw(c, EV_HOST_CMD, b, 1, scratch);
         (VOID)NvtWriteAddr(c, BOOT_RDY_ADDR, 1);
-        KeStallExecutionProcessor(5000);
+        DelayMs(5);
         t1 = KeQueryPerformanceCounter(NULL);
         LOG("download pass %lu took %lu ms", tries, (ULONG)((t1.QuadPart - t0.QuadPart) * 1000 / f.QuadPart));
         st = CheckResetState(c, RESET_STATE_INIT, 10);
@@ -1015,7 +1029,7 @@ BOOLEAN NtIrqIsr(WDFINTERRUPT Interrupt, ULONG MessageID)
     UNREFERENCED_PARAMETER(MessageID);
 
     if (InterlockedCompareExchange(&c->irqEnabled, 0, 0) == 0) {
-        return TRUE;
+        return FALSE;
     }
 
     (VOID)InterlockedIncrement(&c->hbIrq);
@@ -1180,6 +1194,22 @@ NTSTATUS NtDeviceAdd(WDFDRIVER drv, PWDFDEVICE_INIT init)
     ta.ExecutionLevel = WdfExecutionLevelPassive;
     st = WdfTimerCreate(&tc, &ta, &c->poll);
     if (!NT_SUCCESS(st)) LOG("poll timer create failed %08X", st);
+
+    {
+        WDF_INTERRUPT_CONFIG ic;
+        WDF_INTERRUPT_CONFIG_INIT(&ic, NtIrqIsr, NULL);
+        ic.AutomaticSerialization = FALSE;
+        ic.PassiveHandling = TRUE;
+        ic.EvtInterruptWorkItem = NtIrqWorkItem;
+        st = WdfInterruptCreate(dev, &ic, WDF_NO_OBJECT_ATTRIBUTES, &c->irq);
+        if (!NT_SUCCESS(st)) {
+            ic.PassiveHandling = FALSE;
+            st = WdfInterruptCreate(dev, &ic, WDF_NO_OBJECT_ATTRIBUTES, &c->irq);
+        }
+        if (!NT_SUCCESS(st)) {
+            LOG("NtDeviceAdd WdfInterruptCreate failed %08X; timer polling fallback", st);
+        }
+    }
     {
         WDF_IO_QUEUE_CONFIG qc; WDFQUEUE q;
         WDF_IO_QUEUE_CONFIG_INIT_DEFAULT_QUEUE(&qc, WdfIoQueueDispatchParallel);
@@ -1215,6 +1245,7 @@ NTSTATUS NtPrepare(WDFDEVICE dev, WDFCMRESLIST raw, WDFCMRESLIST xl)
     ULONG count;
     PCM_PARTIAL_RESOURCE_DESCRIPTOR irqRaw = NULL;
     PCM_PARTIAL_RESOURCE_DESCRIPTOR irqXl = NULL;
+    BOOLEAN firstIrqSkipped = FALSE;
     NTSTATUS st;
     PVOID cbHandle = NULL;
 
@@ -1224,7 +1255,7 @@ NTSTATUS NtPrepare(WDFDEVICE dev, WDFCMRESLIST raw, WDFCMRESLIST xl)
         if (r->Type == CmResourceTypeMemory && !c->se) {
             if (r->u.Memory.Start.QuadPart != 0x990000) {   /* only pipa's SE4 - never a Kona MTP DSDT SPI4 */
                 LOG("SE mem %I64X is not pipa SE4 (0x990000) - not touching it (old/unpatched DSDT?)", r->u.Memory.Start.QuadPart);
-                return STATUS_SUCCESS;
+                return STATUS_DEVICE_CONFIGURATION_ERROR;
             }
             c->seLen = r->u.Memory.Length;
             c->se = (PUCHAR)MmMapIoSpaceEx(r->u.Memory.Start, c->seLen, PAGE_READWRITE | PAGE_NOCACHE);
@@ -1235,6 +1266,7 @@ NTSTATUS NtPrepare(WDFDEVICE dev, WDFCMRESLIST raw, WDFCMRESLIST xl)
              * Polled GeniXfer raises SE4 IRQ bits; only bind a touch/GPIO interrupt resource. */
             if (rRaw != NULL && rRaw->u.Interrupt.Vector == QUP_SE4_GSIV &&
                 (r->Flags & CM_RESOURCE_INTERRUPT_LATCHED) == 0) {
+                firstIrqSkipped = TRUE;
                 LOG("skipping GENI SE4 IRQ raw=0x%lX xl=0x%lX; polled SPI mode stays active",
                     rRaw->u.Interrupt.Vector, r->u.Interrupt.Vector);
             } else {
@@ -1245,7 +1277,8 @@ NTSTATUS NtPrepare(WDFDEVICE dev, WDFCMRESLIST raw, WDFCMRESLIST xl)
     }
 
     if (c->se == NULL) {
-        return STATUS_SUCCESS;
+        LOG("missing or unmapped 0x990000 MMIO resource; failing NtPrepare");
+        return STATUS_INSUFFICIENT_RESOURCES;
     }
 
     /* Optional registry overrides under Services\nt36532spi\Parameters:
@@ -1287,6 +1320,11 @@ NTSTATUS NtPrepare(WDFDEVICE dev, WDFCMRESLIST raw, WDFCMRESLIST xl)
     }
 
     if (irqXl != NULL && irqRaw != NULL && !c->forcePollOnly) {
+        if (firstIrqSkipped && c->irq != NULL) {
+            /* Legacy DSDT placed SE4 GSIV 0x27D before GPIO 39; rebind explicitly to GPIO 39 */
+            WdfObjectDelete(c->irq);
+            c->irq = NULL;
+        }
         if (c->irq == NULL) {
             WDF_INTERRUPT_CONFIG ic;
             WDF_INTERRUPT_CONFIG_INIT(&ic, NtIrqIsr, NULL);
@@ -1302,16 +1340,25 @@ NTSTATUS NtPrepare(WDFDEVICE dev, WDFCMRESLIST raw, WDFCMRESLIST xl)
             }
             if (NT_SUCCESS(st)) {
                 c->irqConnected = TRUE;
-                LOG("connected touch IRQ vec=0x%lX flags=0x%X passive=%lu",
-                    irqXl->u.Interrupt.Vector, (ULONG)irqXl->Flags, (ULONG)ic.PassiveHandling);
+                LOG("connected touch IRQ vec=0x%lX flags=0x%X",
+                    irqXl->u.Interrupt.Vector, (ULONG)irqXl->Flags);
             } else {
                 LOG("WdfInterruptCreate failed st=0x%08X; using timer polling", st);
             }
         } else {
             c->irqConnected = TRUE;
+            LOG("bound DeviceAdd touch IRQ vec=0x%lX flags=0x%X",
+                irqXl->u.Interrupt.Vector, (ULONG)irqXl->Flags);
         }
-    } else if (irqXl == NULL) {
-        LOG("no GPIO39 GpioInt in _CRS; using timer polling fallback");
+    } else {
+        if (c->irq != NULL) {
+            WdfObjectDelete(c->irq);
+            c->irq = NULL;
+        }
+        c->irqConnected = FALSE;
+        if (irqXl == NULL) {
+            LOG("no GPIO39 GpioInt in _CRS; using timer polling fallback");
+        }
     }
 
     if (c->powerCbHandle == NULL) {

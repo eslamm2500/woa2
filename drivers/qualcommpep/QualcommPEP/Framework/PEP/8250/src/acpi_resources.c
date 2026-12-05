@@ -111,7 +111,10 @@ const ppp_res_t* lookup_ppp_name(const char* n)
 const gdsc_res_t gdscs[] = {
 #if defined(PEP_TARGET_8250)
     {"ufs_phy_gdsc", 0x0B76D452u, 0x77004u, GDSC_RAIL_CX | GDSC_RAIL_MX},
+    {"gcc_ufs_phy_gdsc", 0x0B76D452u, 0x77004u, GDSC_RAIL_CX | GDSC_RAIL_MX},
     {"pcie_0_gdsc", 0xC1C9C0D4u, 0x6B004u, GDSC_RAIL_CX | GDSC_RAIL_MX},
+    {"usb30_prim_gdsc", 0x00020029u, 0x0F004u, GDSC_RAIL_CX | GDSC_RAIL_MX},
+    {"disp_cc_mdss_core_gdsc", 0x00020006u, 0x3000u, GDSC_RAIL_MX},
 #else
     {"gcc_ufs_phy_gdsc", 0x0B76D452u, 0x67004u, GDSC_RAIL_CX | GDSC_RAIL_MX},
     {"gcc_pcie_0_gdsc", 0xC1C9C0D4u, 0x6B004u, GDSC_RAIL_CX | GDSC_RAIL_MX},

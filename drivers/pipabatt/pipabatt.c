@@ -1166,6 +1166,22 @@ NTSTATUS PipaBattDeviceAdd(WDFDRIVER drv, PWDFDEVICE_INIT init)
         LOG("WdfDeviceCreateDeviceInterface failed st=0x%08X", st);
     }
 
+    {
+        WDF_INTERRUPT_CONFIG ic;
+        WDF_INTERRUPT_CONFIG_INIT(&ic, PipaBattEvtInterruptIsr, NULL);
+        ic.AutomaticSerialization = FALSE;
+        ic.PassiveHandling = TRUE;
+        ic.EvtInterruptWorkItem = PipaBattEvtInterruptWorkItem;
+        st = WdfInterruptCreate(dev, &ic, WDF_NO_OBJECT_ATTRIBUTES, &c->interrupt);
+        if (!NT_SUCCESS(st)) {
+            ic.PassiveHandling = FALSE;
+            st = WdfInterruptCreate(dev, &ic, WDF_NO_OBJECT_ATTRIBUTES, &c->interrupt);
+        }
+        if (!NT_SUCCESS(st)) {
+            LOG("DeviceAdd WdfInterruptCreate failed st=0x%08X; timer polling fallback", st);
+        }
+    }
+
     return STATUS_SUCCESS;
 }
 
@@ -1230,30 +1246,12 @@ NTSTATUS PipaBattPrepare(WDFDEVICE dev, WDFCMRESLIST raw, WDFCMRESLIST xl)
     }
 
     if (irqXl != NULL && irqRaw != NULL) {
-        if (c->interrupt == NULL) {
-            WDF_INTERRUPT_CONFIG ic;
-            WDF_INTERRUPT_CONFIG_INIT(&ic, PipaBattEvtInterruptIsr, NULL);
-            ic.InterruptRaw = irqRaw;
-            ic.InterruptTranslated = irqXl;
-            ic.AutomaticSerialization = FALSE;
-            ic.PassiveHandling = TRUE;
-            ic.EvtInterruptWorkItem = PipaBattEvtInterruptWorkItem;
-            st = WdfInterruptCreate(dev, &ic, WDF_NO_OBJECT_ATTRIBUTES, &c->interrupt);
-            if (!NT_SUCCESS(st)) {
-                /* Fallback for non-passive interrupt controllers: ISR stays DIRQL-safe and queues workitem */
-                ic.PassiveHandling = FALSE;
-                st = WdfInterruptCreate(dev, &ic, WDF_NO_OBJECT_ATTRIBUTES, &c->interrupt);
-            }
-            if (NT_SUCCESS(st)) {
-                c->irqConnected = TRUE;
-                LOG("connected optional IRQ (vec=0x%lX passive=%u)", irqXl->u.Interrupt.Vector, (ULONG)ic.PassiveHandling);
-            } else {
-                LOG("WdfInterruptCreate failed st=0x%08X; using timer polling fallback", st);
-            }
-        } else {
+        if (c->interrupt != NULL) {
             c->irqConnected = TRUE;
+            LOG("bound optional IRQ (vec=0x%lX)", irqXl->u.Interrupt.Vector);
         }
     } else {
+        c->irqConnected = FALSE;
         LOG("no interrupt resource in _CRS; using timer polling mode");
     }
 
@@ -1392,6 +1390,10 @@ BOOLEAN PipaBattEvtInterruptIsr(WDFINTERRUPT Interrupt, ULONG MessageID)
     PDEV_CTX c = GetCtx(WdfInterruptGetDevice(Interrupt));
 
     UNREFERENCED_PARAMETER(MessageID);
+
+    if (!c->hwReady) {
+        return FALSE;
+    }
 
     (VOID)InterlockedIncrement(&c->irqCount);
     (VOID)WdfInterruptQueueWorkItemForIsr(Interrupt);
@@ -1576,17 +1578,25 @@ VOID PipaBattEvtIoDeviceControl(
             /* Pre-check live telemetry before toggling CHG_EN so we never pulse into a fault/hot/full battery */
             st = PipaBattRefreshTelemetryLocked(c);
             if (NT_SUCCESS(st)) {
-                if (!PipaBattIsSafeToPumpLocked(c)) {
-                    LOG("IOCTL set pump=1 blocked by safety gate (vbat=%lu tdie=%ld flt=0x%06X alt=0x%06X)",
-                        c->telemetry.VbatMv, c->telemetry.DieTempCx10,
-                        c->telemetry.FaultFlags, c->telemetry.AlertFlags);
+                if (!PipaBattIsSafeToPumpLocked(c) ||
+                    c->fgBattTempCx10 >= 450 ||
+                    (c->chargeLimitActive && !c->chargeLimitBypass)) {
+                    LOG("IOCTL set pump=1 blocked by safety gate (vbat=%lu tdie=%ld tfg=%ld lim=%u flt=0x%06X alt=0x%06X)",
+                        c->telemetry.VbatMv, c->telemetry.DieTempCx10, c->fgBattTempCx10,
+                        (ULONG)c->chargeLimitActive, c->telemetry.FaultFlags, c->telemetry.AlertFlags);
                     st = STATUS_DEVICE_BUSY;
                 } else {
                     st = PipaBattSetPumpLocked(c, TRUE);
+                    if (NT_SUCCESS(st)) {
+                        c->enableFastChargePump = TRUE;
+                    }
                 }
             }
         } else {
             st = PipaBattSetPumpLocked(c, FALSE);
+            if (NT_SUCCESS(st)) {
+                c->enableFastChargePump = FALSE;
+            }
         }
         if (NT_SUCCESS(st)) {
             if (NT_SUCCESS(PipaBattRefreshTelemetryLocked(c)) && enable) {
@@ -1655,6 +1665,7 @@ VOID PipaBattEvtIoDeviceControl(
                     PipaBattIsSafeToPumpLocked(c)) {
                     (VOID)PipaBattSetPumpLocked(c, TRUE);
                 }
+                (VOID)PipaBattApplyPolicyLocked(c);
             }
         }
         WdfWaitLockRelease(c->lock);

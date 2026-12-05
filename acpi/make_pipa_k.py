@@ -284,6 +284,23 @@ def main():
     if len(sys.argv) < 3:
         sys.exit(__doc__)
     src, dst = sys.argv[1], sys.argv[2]
+    known_flags = {
+        '--keep-uid', '--ufs-rails', '--ufs-nopep', '--ufs-dep-scm', '--pkg-fix',
+        '--qpep-crs', '--pipa-qup', '--pipa-i2c15', '--pipa-bklt', '--pipa-spi4',
+        '--pipa-touch-irq', '--pipa-hall', '--pipa-cdsp', '--pipa-nfc', '--pipa-camera',
+        '--pipa-bt', '--pipa-btpwr', '--pipa-bt-own', '--pipa-wpwr', '--pipa-pcie',
+        '--pcie-nopep', '--pipa-gpu', '--pipa-battery', '--pipa-typec', '--pipa-audio',
+    }
+    flags = set(sys.argv[3:])
+    unknown = sorted(f for f in flags if f not in known_flags)
+    if unknown:
+        sys.exit(f'ERROR: unknown flag(s): {", ".join(unknown)}')
+    if '--pipa-i2c15' in flags and '--pipa-bt' not in flags:
+        sys.exit('ERROR: --pipa-i2c15 requires --pipa-bt (otherwise UR18 remains on GPIO 43-46 and collides with I2C5 on GPIO 44-45)')
+    if '--pipa-bt' in flags and '--pipa-wpwr' in flags and '--pipa-bt-own' not in flags:
+        sys.exit('ERROR: --pipa-bt with --pipa-wpwr requires --pipa-bt-own (prevents GSIV 0x27F collision between UR18 and WPWR)')
+    if '--pipa-bt-own' in flags and '--pipa-bt' not in flags:
+        sys.exit('ERROR: --pipa-bt-own requires --pipa-bt')
     d = bytearray(open(src, 'rb').read())
     assert d[:4] == b'DSDT', 'not a DSDT'
     n = bytes(d).count(b'QCOM05')
@@ -509,7 +526,8 @@ def main():
         dev = b.find(b'PCI0\x08_DEP')
         assert dev > 0 and b.count(b'PCI0\x08_DEP') == 1, 'PCI0 _DEP'
         q = b.find(b'QPPX', dev, dev + 64); assert q > 0, 'PCI0 _DEP QPPX'
-        d[q:q+4] = b'PEP0'
+        dep2 = b'WPWR' if '--pipa-wpwr' in flags else b'PEP0'
+        d[q:q+4] = dep2
         cca_pat = b'\x14\x08_CCA\x00\xa4\x01'
         cca_win = b[dev:dev + 256]
         assert cca_win.count(cca_pat) == 1, 'PCI0 _CCA'
@@ -526,7 +544,7 @@ def main():
                 if t < 0: break
                 m = re.search(rb'\x0a\x24', bytes(d[t:t + 16]))
                 if m: d[t + m.start() + 1] = 80; n += 1
-        print(f'pipa pcie: PCI0 _DEP QPPX -> PEP0, PCI0._CCA -> 0, {n} PEP TLMM gpio36 -> gpio80')
+        print(f'pipa pcie: PCI0 _DEP QPPX -> {dep2.decode()}, PCI0._CCA -> 0, {n} PEP TLMM gpio36 -> gpio80')
     if '--pcie-nopep' in sys.argv:
         old, new = b'\\_SB.PCI0\x00', b'\\_SB.PCIZ\x00'
         cnt = bytes(d).count(old)
@@ -1037,10 +1055,16 @@ def main():
         old_items = b[items_off:buf_op_off + 1 + buf_plen - 2]  # strip EndTag 79 00
         touch_irq_gpio = aml_gpio_int_gio0(39, int_io_flags=0x0001, pin_cfg=0x00, debounce=0)
         assert touch_irq_gpio not in old_items, 'SPI4 GPIO 39 GpioInt already present'
-        new_rbuf = aml_resource_template(old_items + touch_irq_gpio)
+        se4_irq = b'\x89\x06\x00\x01\x01' + struct.pack('<I', 0x27D)
+        if se4_irq in old_items:
+            idx_27d = old_items.index(se4_irq)
+            new_items = old_items[:idx_27d] + touch_irq_gpio + old_items[idx_27d:]
+        else:
+            new_items = old_items + touch_irq_gpio
+        new_rbuf = aml_resource_template(new_items)
         new_crs = aml_wrap(b'\x14', b'_CRS\x00\x08RBUF' + new_rbuf + b'\xa4RBUF')
         aml_splice_in_sb(d, [spi4_plen_off], crs_op_off, 1 + crs_plen, new_crs)
-        print('pipa touch-irq: appended GPIO 39 GpioInt (Edge/ActiveHigh/PullDefault) to \\_SB.SPI4._CRS; added \\_SB.GIO0 to _DEP')
+        print('pipa touch-irq: placed GPIO 39 GpioInt first in \\_SB.SPI4._CRS (Edge/ActiveHigh/PullDefault); added \\_SB.GIO0 to _DEP')
     if '--pipa-hall' in sys.argv:
         # Append \_SB.HALL (ACPI\PIPA0C0D: magnetic Hall cover sensor / Lid on TLMM GPIO 110).
         # GpioInt: Edge, ActiveBoth, ExclusiveAndWake, PullUp, 15ms (1500 * 10us) debounce.
@@ -1109,6 +1133,53 @@ def main():
                 aml_splice_in_sb(d, [plen_off], end, 0, sta_aml)
                 added_sta.append(dev_name.decode())
         print(f'pipa camera: verified CAMP/MPCS/VFE0/CAMS/CAMF/CAMI (_DEP/_SUB ok); added _STA=0x0F to {added_sta}')
+    # Post-patch sanity check: verify no two distinct active (non-parked) devices claim the same GSIV or MMIO base
+    b_final = bytes(d)
+    def _enclosing_active_device(buf, off):
+        dp = off
+        while True:
+            dp = buf.rfind(b'\x5b\x82', 0, dp)
+            if dp < 0:
+                return None
+            _, nb = aml_dec_pkglen(buf, dp + 2)
+            ns = dp + 2 + nb
+            if ns + 4 <= len(buf) and all(32 <= c < 127 for c in buf[ns:ns + 4]):
+                dev_slice = buf[dp:min(len(buf), dp + 512)]
+                if b'\x08_HID\rQCOMFFFF' in dev_slice or b'\x14\x09_STA\x00\xa4\x00' in dev_slice or b'\x08_STA\x00' in dev_slice:
+                    return None
+                return buf[ns:ns + 4].decode('ascii', 'replace')
+        return None
+
+    seen_gsivs = {}
+    pos = 0
+    irq_tag = b'\x89\x06\x00\x01\x01'
+    while True:
+        idx = b_final.find(irq_tag, pos)
+        if idx == -1:
+            break
+        gsiv = int.from_bytes(b_final[idx + 5:idx + 9], 'little')
+        dname = _enclosing_active_device(b_final, idx)
+        if dname is not None:
+            if gsiv in seen_gsivs and seen_gsivs[gsiv] != dname:
+                raise AssertionError(f'Post-patch GSIV collision: 0x{gsiv:X} claimed by {seen_gsivs[gsiv]} and {dname}')
+            seen_gsivs[gsiv] = dname
+        pos = idx + 9
+
+    seen_mmio = {}
+    pos = 0
+    mem_tag = b'\x86\x09\x00\x01'
+    while True:
+        idx = b_final.find(mem_tag, pos)
+        if idx == -1:
+            break
+        base = int.from_bytes(b_final[idx + 4:idx + 8], 'little')
+        dname = _enclosing_active_device(b_final, idx)
+        if dname is not None and base != 0:
+            if base in seen_mmio and seen_mmio[base] != dname:
+                raise AssertionError(f'Post-patch MMIO collision: 0x{base:X} claimed by {seen_mmio[base]} and {dname}')
+            seen_mmio[base] = dname
+        pos = idx + 12
+    print(f'post-patch sanity check: {len(seen_gsivs)} active GSIV(s), {len(seen_mmio)} active MMIO base(s) unique')
     d[9] = 0
     d[9] = (-sum(d)) & 0xFF
     assert sum(d) & 0xFF == 0 and len(d) == int.from_bytes(d[4:8], 'little')

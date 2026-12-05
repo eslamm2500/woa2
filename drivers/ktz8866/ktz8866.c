@@ -87,6 +87,7 @@ typedef struct _DEV_CTX {
     UCHAR blSinks;
     BOOLEAN blSinksKnown;
     BOOLEAN hwReady;
+    BOOLEAN inD0;
     BOOLEAN userBlanked;
     BOOLEAN gammaCurve;
     BOOLEAN syncWindowsBrightness;
@@ -400,6 +401,10 @@ static NTSTATUS KtzApplyDisplayStateLocked(_In_ PDEV_CTX c)
 {
     ULONG target;
 
+    if (!c->inD0) {
+        return STATUS_SUCCESS;
+    }
+
     if (c->displayState == (ULONG)PowerMonitorOff || c->userBlanked) {
         return KtzSetHardwareLocked(c, 0, FALSE);
     }
@@ -582,6 +587,7 @@ NTSTATUS KtzPrepare(WDFDEVICE dev, WDFCMRESLIST raw, WDFCMRESLIST xl)
     syncWinBrt = (KtzQueryDwordReg(dev, L"SyncWindowsBrightness", KTZ_DEFAULT_SYNC_WINBRT) != 0u) ? TRUE : FALSE;
 
     WdfWaitLockAcquire(c->lock, NULL);
+    c->inD0 = FALSE;
     c->activeBrightness = initBrt;
     c->currentBrightness = initBrt;
     c->displayState = (ULONG)PowerMonitorOn;
@@ -654,6 +660,7 @@ NTSTATUS KtzRelease(WDFDEVICE dev, WDFCMRESLIST xl)
     }
 
     WdfWaitLockAcquire(c->lock, NULL);
+    c->inD0 = FALSE;
     c->hwReady = FALSE;
     spb = c->spb;
     c->spb = NULL;
@@ -683,6 +690,7 @@ NTSTATUS KtzD0Entry(WDFDEVICE dev, WDF_POWER_DEVICE_STATE prev)
     UNREFERENCED_PARAMETER(prev);
 
     WdfWaitLockAcquire(c->lock, NULL);
+    c->inD0 = TRUE;
 
     for (i = 0; i < sizeof(regs); i++) {
         st = KtzRead(c, regs[i], &v[i]);
@@ -735,6 +743,7 @@ NTSTATUS KtzD0Exit(WDFDEVICE dev, WDF_POWER_DEVICE_STATE target)
         /* Switch backlight off on D0 exit while keeping reg 0x09 LCD bias untouched. */
         st = KtzSetHardwareLocked(c, 0u, FALSE);
     }
+    c->inD0 = FALSE;
     WdfWaitLockRelease(c->lock);
 
     LOG("D0 exit -> D%d st=0x%08X", (int)target - 1, st);

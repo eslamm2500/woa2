@@ -56,6 +56,8 @@ typedef struct _BATT_CTX {
     BOOLEAN   lastPubOnline;
     BOOLEAN   havePublished;
     LONG      sid2Apid[256];
+    UNICODE_STRING battInterfaceLink;
+    BOOLEAN   battInterfaceEnabled;
 } BATT_CTX, *PBATT_CTX;
 WDF_DECLARE_CONTEXT_TYPE_WITH_NAME(BATT_CTX, BattCtx)
 
@@ -126,7 +128,14 @@ static NTSTATUS SpmiReadRetry(PBATT_CTX c, UCHAR sid, USHORT addr, UCHAR *buf, U
     NTSTATUS st = STATUS_IO_DEVICE_ERROR;
     ULONG r;
     for (r = 0; r < maxAttempts && !NT_SUCCESS(st); r++) {
-        if (r) KeStallExecutionProcessor(150);
+        if (r) {
+            if (KeGetCurrentIrql() == PASSIVE_LEVEL) {
+                LARGE_INTEGER d; d.QuadPart = -1500LL;
+                KeDelayExecutionThread(KernelMode, FALSE, &d);
+            } else {
+                KeStallExecutionProcessor(50);
+            }
+        }
         st = SpmiRead(c, sid, addr, buf, len);
     }
     return st;
@@ -399,12 +408,18 @@ VOID BattIfWork(WDFWORKITEM w)
     PBATT_CTX c = BattCtx(WdfWorkItemGetParentObject(w));
     UNICODE_STRING link; NTSTATUS st;
     if (DumpInterfaces(c)) return;
+    if (c->battInterfaceLink.Buffer != NULL) return;
     st = IoRegisterDeviceInterface(WdfDeviceWdmGetPhysicalDevice(c->dev), &PipaGuidBattery, NULL, &link);
     LOG("IoRegisterDeviceInterface st=%08X", st);
     if (NT_SUCCESS(st)) {
         st = IoSetDeviceInterfaceState(&link, TRUE);
         LOG("IoSetDeviceInterfaceState %wZ st=%08X", &link, st);
-        RtlFreeUnicodeString(&link);
+        if (NT_SUCCESS(st)) {
+            c->battInterfaceLink = link;
+            c->battInterfaceEnabled = TRUE;
+        } else {
+            RtlFreeUnicodeString(&link);
+        }
     }
     DumpInterfaces(c);
 }
@@ -583,6 +598,14 @@ NTSTATUS BattRelease(WDFDEVICE dev, WDFCMRESLIST xlat)
     if (passive) {
         if (c->sampleWork) WdfWorkItemFlush(c->sampleWork);
         if (c->ifWork) WdfWorkItemFlush(c->ifWork);
+    }
+    if (c->battInterfaceLink.Buffer != NULL) {
+        if (c->battInterfaceEnabled) {
+            (VOID)IoSetDeviceInterfaceState(&c->battInterfaceLink, FALSE);
+            c->battInterfaceEnabled = FALSE;
+        }
+        RtlFreeUnicodeString(&c->battInterfaceLink);
+        RtlZeroMemory(&c->battInterfaceLink, sizeof(c->battInterfaceLink));
     }
     if (c->classHandle) { BatteryClassUnload(c->classHandle); c->classHandle = NULL; }
     if (passive) WdfWaitLockAcquire(c->waitLock, NULL);

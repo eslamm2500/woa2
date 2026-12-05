@@ -56,7 +56,9 @@ typedef struct _FDO_CTX {
     WDFSPINLOCK pktLock;
     WDFQUEUE ioQueue, evtQueue, aclQueue;
     LIST_ENTRY evtList, aclList; ULONG evtCount, aclCount;
-    WDFSPINLOCK txLock;    /* spinlock: the WAKE_ACK is sent straight from the RX DPC */
+    WDFSPINLOCK txLock;    /* short spinlock: protects txActive, pending IBS flags, and 1-byte UartTxIbs */
+    WDFWAITLOCK txWaitLock; /* PASSIVE_LEVEL lock: serializes multi-byte UartTx HCI packet writes */
+    BOOLEAN txActive, pendingIbsAck, pendingIbsWake;
     BTHX_CAPABILITIES caps;
     ULONG cntTx, cntEvt, cntAcl, cntSco, isrCount, ioctlLogged, polls, rawLogged;
     BOOLEAN verboseStats, keepControllerAwake, leaveNvmDeepSleep, disableBatteryChild;
@@ -183,7 +185,8 @@ static VOID SmmuMapPcie(VOID)
     LOG("smmu: scr0=%08X idr0=%08X idr1=%08X nsmr=%u ncb=%u cb@+%X gfsr=%08X",
         SR(b, 0), idr0, idr1, nsmr, ncb, cbOff, gfsr);
     if (gfsr) {
-        LOG("smmu: global fault latched gfsr=%08X gfsynr0=%08X gfsynr1=%08X", gfsr, SR(b, 0x50), SR(b, 0x54));
+        LOG("smmu: global fault latched gfsr=%08X gfsynr0=%08X gfsynr1=%08X (clearing)", gfsr, SR(b, 0x50), SR(b, 0x54));
+        SW(b, 0x48, gfsr);
     }
     if (cbOff + ncb * pg > SMMU_SIZE || nsmr > 128) { LOG("smmu: unexpected layout, skip"); goto out; }
     /* check each SID individually (respecting SMR mask) to avoid duplicate SMRs (SMCF) or partial maps */
@@ -204,7 +207,18 @@ static VOID SmmuMapPcie(VOID)
         }
         if (!mapped[k]) needMap++;
     }
-    if (needMap == 0) goto out;
+    if (needMap == 0) {
+        if (cb != 0xFFFFFFFF) {
+            PUCHAR c = b + cbOff + cb * pg;
+            ULONG fsr = SR(c, 0x58);
+            if (fsr) {
+                LOG("smmu: clearing stale cb%u fsr=%08X on reuse", cb, fsr);
+                SW(c, 0x58, fsr);
+            }
+        }
+        LOG("smmu: 0x1C00/0x1C01 reused (cb%u)", cb);
+        goto out;
+    }
     /* free context bank if we don't already have one to share: CBAR == 0 and not referenced by any S2CR */
     if (cb == 0xFFFFFFFF) {
         for (i = 0; i < ncb && cb == 0xFFFFFFFF; i++) {
@@ -395,11 +409,25 @@ static VOID UartTxTimed(PUCHAR se, const UCHAR *b, ULONG n, ULONG fifoLoops, ULO
     W(SE_GENI_M_CMD0, 1u << 27);
     for (i = 0; i < n; i += 4) {
         w = 0; for (t = 0; t < 4 && i + t < n; t++) w |= (ULONG)b[i + t] << (8 * t);
-        for (t = 0; t < fifoLoops && (R(SE_GENI_TX_FIFO_STATUS) & 0x0FFFFFFF) >= 14; t++) KeStallExecutionProcessor(50);
+        for (t = 0; t < fifoLoops && (R(SE_GENI_TX_FIFO_STATUS) & 0x0FFFFFFF) >= 14; t++) {
+            if (KeGetCurrentIrql() == PASSIVE_LEVEL) {
+                LARGE_INTEGER d; d.QuadPart = -500LL;
+                KeDelayExecutionThread(KernelMode, FALSE, &d);
+            } else {
+                KeStallExecutionProcessor(50);
+            }
+        }
         if ((R(SE_GENI_TX_FIFO_STATUS) & 0x0FFFFFFF) >= 14) break;
         W(SE_GENI_TX_FIFOn, w);
     }
-    for (t = 0; t < doneLoops && !(R(SE_GENI_M_IRQ_STATUS) & 1u); t++) KeStallExecutionProcessor(50);
+    for (t = 0; t < doneLoops && !(R(SE_GENI_M_IRQ_STATUS) & 1u); t++) {
+        if (KeGetCurrentIrql() == PASSIVE_LEVEL) {
+            LARGE_INTEGER d; d.QuadPart = -500LL;
+            KeDelayExecutionThread(KernelMode, FALSE, &d);
+        } else {
+            KeStallExecutionProcessor(50);
+        }
+    }
     if (g_verbose) LOG("tx %lu bytes m_irq=%08X status=%08X ios=%08X", n, R(SE_GENI_M_IRQ_STATUS), R(SE_GENI_STATUS), R(SE_GENI_IOS));
     if (!(R(SE_GENI_M_IRQ_STATUS) & 1u)) {
         W(SE_GENI_M_CMD_CTRL_REG, 1u << 2);
@@ -844,7 +872,10 @@ static VOID ParseByte(PFDO_CTX c, UCHAR b)
             static const UCHAR ack = 0xFC;
             c->ibsWakeInd++;
             WdfSpinLockAcquire(c->txLock);
-            if (c->se && c->ready && !c->suspended) UartTxIbs(c->se, ack);
+            if (c->se && c->ready && !c->suspended) {
+                if (c->txActive) c->pendingIbsAck = TRUE;
+                else UartTxIbs(c->se, ack);
+            }
             c->ibsAwake = TRUE;
             WdfSpinLockRelease(c->txLock);
             KeSetEvent(&c->wakeAck, 0, FALSE);
@@ -856,7 +887,10 @@ static VOID ParseByte(PFDO_CTX c, UCHAR b)
             if (c->keepControllerAwake) {   /* wake it straight back up (sleep/wake round trips lag HID input) */
                 static const UCHAR wake = 0xFD;
                 WdfSpinLockAcquire(c->txLock);
-                if (c->se && c->ready && !c->suspended) UartTxIbs(c->se, wake);
+                if (c->se && c->ready && !c->suspended) {
+                    if (c->txActive) c->pendingIbsWake = TRUE;
+                    else UartTxIbs(c->se, wake);
+                }
                 WdfSpinLockRelease(c->txLock);
             }
             return;
@@ -954,14 +988,28 @@ static NTSTATUS WriteHci(PFDO_CTX c, WDFREQUEST req, size_t inLen)
         }
         if (!c->ibsAwake) { c->ibsWakeTimeout++; c->ibsAwake = TRUE; LOG("bthx: no WAKE_ACK from controller, sending anyway"); }
     }
+    WdfWaitLockAcquire(c->txWaitLock, NULL);
     WdfSpinLockAcquire(c->txLock);
     if (!c->ready || c->suspended || !c->se) {
         WdfSpinLockRelease(c->txLock);
+        WdfWaitLockRelease(c->txWaitLock);
         ExFreePool(buf);
         return STATUS_DEVICE_NOT_READY;
     }
-    UartTx(c->se, buf, 1 + h->DataLen);
+    c->txActive = TRUE;
     WdfSpinLockRelease(c->txLock);
+    UartTx(c->se, buf, 1 + h->DataLen);
+    WdfSpinLockAcquire(c->txLock);
+    c->txActive = FALSE;
+    if (c->se && c->ready && !c->suspended) {
+        if (c->pendingIbsAck) { c->pendingIbsAck = FALSE; UartTxIbs(c->se, 0xFC); }
+        if (c->pendingIbsWake) { c->pendingIbsWake = FALSE; UartTxIbs(c->se, 0xFD); }
+    } else {
+        c->pendingIbsAck = FALSE;
+        c->pendingIbsWake = FALSE;
+    }
+    WdfSpinLockRelease(c->txLock);
+    WdfWaitLockRelease(c->txWaitLock);
     ExFreePool(buf);
     c->cntTx++;
     WdfRequestCompleteWithInformation(req, STATUS_SUCCESS, h->DataLen);
@@ -1416,6 +1464,8 @@ static VOID StartBtWorker(PFDO_CTX c, PCSTR reason)
 /* Hang catcher: when a stuck CPU blocks debugger break-in, set HangCatcherSec or
    ed pipapwr!g_PipaBugcheckSec 0n120 and the watchdog thread bugchecks (0xE2) after N s. */
 volatile ULONG g_PipaBugcheckSec = 0;
+static KEVENT g_HangStopEvent;
+static PKTHREAD g_HangThread = NULL;
 
 static VOID HangCatcher(PVOID ctx)
 {
@@ -1424,11 +1474,25 @@ static VOID HangCatcher(PVOID ctx)
     d.QuadPart = -10000000LL;
     for (;;) {
         ULONG lim = g_PipaBugcheckSec;
-        KeDelayExecutionThread(KernelMode, FALSE, &d);
+        if (KeWaitForSingleObject(&g_HangStopEvent, Executive, KernelMode, FALSE, &d) == STATUS_SUCCESS) {
+            PsTerminateSystemThread(STATUS_SUCCESS);
+            return;
+        }
         if (lim && (KeQueryInterruptTime() - t0) / 10000000ULL >= lim) {
             DbgPrintEx(DPFLTR_IHVDRIVER_ID, DPFLTR_ERROR_LEVEL, "pipapwr: hang catcher firing after %lu s\n", lim);
             KeBugCheckEx(0xE2, 0x50495041, lim, 0, 0);
         }
+    }
+}
+
+static VOID PwrDriverUnload(WDFDRIVER drv)
+{
+    UNREFERENCED_PARAMETER(drv);
+    if (g_HangThread != NULL) {
+        KeSetEvent(&g_HangStopEvent, IO_NO_INCREMENT, FALSE);
+        KeWaitForSingleObject(g_HangThread, Executive, KernelMode, FALSE, NULL);
+        ObDereferenceObject(g_HangThread);
+        g_HangThread = NULL;
     }
 }
 
@@ -1448,8 +1512,15 @@ NTSTATUS DriverEntry(PDRIVER_OBJECT drv, PUNICODE_STRING path)
             DbgPrintEx(DPFLTR_IHVDRIVER_ID, DPFLTR_ERROR_LEVEL, "pipapwr: hang catcher armed: bugcheck 0xE2 after %lu s\n", v);
         }
     }
-    if (NT_SUCCESS(PsCreateSystemThread(&th, THREAD_ALL_ACCESS, NULL, NULL, NULL, HangCatcher, NULL))) ZwClose(th);
+    if (g_PipaBugcheckSec != 0) {
+        KeInitializeEvent(&g_HangStopEvent, NotificationEvent, FALSE);
+        if (NT_SUCCESS(PsCreateSystemThread(&th, THREAD_ALL_ACCESS, NULL, NULL, NULL, HangCatcher, NULL))) {
+            ObReferenceObjectByHandle(th, SYNCHRONIZE, *PsThreadType, KernelMode, (PVOID *)&g_HangThread, NULL);
+            ZwClose(th);
+        }
+    }
     WDF_DRIVER_CONFIG_INIT(&cfg, PwrDeviceAdd);
+    cfg.EvtDriverUnload = PwrDriverUnload;
     return WdfDriverCreate(drv, path, WDF_NO_OBJECT_ATTRIBUTES, &cfg, WDF_NO_HANDLE);
 }
 
@@ -1477,6 +1548,7 @@ NTSTATUS PwrDeviceAdd(WDFDRIVER drv, PWDFDEVICE_INIT init)
     WDF_OBJECT_ATTRIBUTES_INIT(&a); a.ParentObject = dev;
     st = WdfSpinLockCreate(&a, &c->pktLock); if (!NT_SUCCESS(st)) return st;
     st = WdfSpinLockCreate(&a, &c->txLock); if (!NT_SUCCESS(st)) return st;
+    st = WdfWaitLockCreate(&a, &c->txWaitLock); if (!NT_SUCCESS(st)) return st;
     st = WdfSpinLockCreate(&a, &c->parseLock); if (!NT_SUCCESS(st)) return st;
     KeInitializeEvent(&c->wakeAck, NotificationEvent, FALSE);
     KeInitializeEvent(&c->btWorkerDone, NotificationEvent, TRUE);
@@ -1583,6 +1655,7 @@ NTSTATUS PwrD0Entry(WDFDEVICE dev, WDF_POWER_DEVICE_STATE prev)
         }
 
         LOG("resume: controller/SE6 lost state across sleep (fw=%08X hci=%lX) - queuing recovery", fw, hciSt);
+        WdfWaitLockAcquire(c->txWaitLock, NULL);
         WdfSpinLockAcquire(c->txLock);
         c->ready = FALSE;
         c->suspended = FALSE;
@@ -1591,6 +1664,7 @@ NTSTATUS PwrD0Entry(WDFDEVICE dev, WDF_POWER_DEVICE_STATE prev)
         c->se = NULL;
         WdfInterruptReleaseLock(c->irq);
         WdfSpinLockRelease(c->txLock);
+        WdfWaitLockRelease(c->txWaitLock);
         if (se) MmUnmapIoSpace(se, 0x4000);
         MaskSeIrqs(c->seMask);
         StartBtWorker(c, "resume recovery");
@@ -1679,6 +1753,7 @@ NTSTATUS PwrRelease(WDFDEVICE dev, WDFCMRESLIST xlat)
     }
     if (c->poll) (VOID)WdfTimerStop(c->poll, passive);
 
+    if (passive) WdfWaitLockAcquire(c->txWaitLock, NULL);
     WdfSpinLockAcquire(c->txLock);
     c->ready = FALSE;
     WdfInterruptAcquireLock(c->irq);
@@ -1688,6 +1763,7 @@ NTSTATUS PwrRelease(WDFDEVICE dev, WDFCMRESLIST xlat)
     c->seMask = NULL;
     WdfInterruptReleaseLock(c->irq);
     WdfSpinLockRelease(c->txLock);
+    if (passive) WdfWaitLockRelease(c->txWaitLock);
 
     FlushParkedPackets(c);
     if (oldSe) MmUnmapIoSpace(oldSe, 0x4000);

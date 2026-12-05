@@ -89,11 +89,13 @@ const unsigned int platform_rail_cnt = (unsigned int)(sizeof(platform_rail_names
 
 const dsdt_route_t platform_routes[] = {
 #if defined(PEP_TARGET_8250)
+    {"ICBID_MASTER_APPSS_PROC", "ICBID_SLAVE_QUP_0"},
     {"ICBID_MASTER_APPSS_PROC", "ICBID_SLAVE_QUP_1"},
     {"ICBID_MASTER_APPSS_PROC", "ICBID_SLAVE_QUP_2"},
     {"ICBID_MASTER_APPSS_PROC", "ICBID_SLAVE_USB3_0"},
     {"ICBID_MASTER_APPSS_PROC", "ICBID_SLAVE_UFS_MEM_CFG"},
     {"ICBID_MASTER_UFS_MEM", "ICBID_SLAVE_EBI1"},
+    {"ICBID_MASTER_QUP_0", "ICBID_SLAVE_EBI1"},
     {"ICBID_MASTER_QUP_1", "ICBID_SLAVE_EBI1"},
     {"ICBID_MASTER_QUP_2", "ICBID_SLAVE_EBI1"},
     {"ICBID_MASTER_USB3_0", "ICBID_SLAVE_EBI1"},
@@ -113,6 +115,71 @@ const dsdt_route_t platform_routes[] = {
 const unsigned int platform_route_cnt = (unsigned int)(sizeof(platform_routes) / sizeof(platform_routes[0]));
 
 const char* const platform_clock_names[] = {
+#if defined(PEP_TARGET_8250)
+    "disp_cc_mdss_ahb_clk",
+    "disp_cc_mdss_byte0_clk",
+    "disp_cc_mdss_byte0_intf_clk",
+    "disp_cc_mdss_core_gdsc",
+    "disp_cc_mdss_esc0_clk",
+    "disp_cc_mdss_mdp_clk",
+    "disp_cc_mdss_pclk0_clk",
+    "disp_cc_mdss_rscc_ahb_clk",
+    "disp_cc_mdss_rscc_vsync_clk",
+    "disp_cc_mdss_vsync_clk",
+    "disp_cc_xo_clk",
+    "gcc_aggre_ufs_phy_axi_clk",
+    "gcc_aggre_usb3_prim_axi_clk",
+    "gcc_cfg_noc_usb3_prim_axi_clk",
+    "gcc_disp_ahb_clk",
+    "gcc_disp_hf_axi_clk",
+    "gcc_disp_xo_clk",
+    "gcc_hlos1_vote_gpu_smmu_clk",
+    "gcc_hlos1_vote_mmu_tcu_clk",
+    "gcc_pcie_0_aux_clk",
+    "gcc_pcie_0_cfg_ahb_clk",
+    "gcc_pcie_0_mstr_axi_clk",
+    "gcc_pcie_0_pipe_clk",
+    "gcc_pcie_0_slv_axi_clk",
+    "gcc_pcie_0_slv_q2a_axi_clk",
+    "gcc_pcie0_phy_refgen_clk",
+    "gcc_pcie_phy_aux_clk",
+    "gcc_qupv3_wrap0_core_2x_clk",
+    "gcc_qupv3_wrap0_core_clk",
+    "gcc_qupv3_wrap0_s1_clk",
+    "gcc_qupv3_wrap0_s3_clk",
+    "gcc_qupv3_wrap0_s4_clk",
+    "gcc_qupv3_wrap0_s6_clk",
+    "gcc_qupv3_wrap_0_m_ahb_clk",
+    "gcc_qupv3_wrap_0_s_ahb_clk",
+    "gcc_qupv3_wrap1_core_2x_clk",
+    "gcc_qupv3_wrap1_core_clk",
+    "gcc_qupv3_wrap1_s3_clk",
+    "gcc_qupv3_wrap_1_m_ahb_clk",
+    "gcc_qupv3_wrap_1_s_ahb_clk",
+    "gcc_qupv3_wrap2_core_2x_clk",
+    "gcc_qupv3_wrap2_core_clk",
+    "gcc_qupv3_wrap2_s1_clk",
+    "gcc_qupv3_wrap2_s2_clk",
+    "gcc_qupv3_wrap2_s3_clk",
+    "gcc_qupv3_wrap_2_m_ahb_clk",
+    "gcc_qupv3_wrap_2_s_ahb_clk",
+    "gcc_ufs_phy_ahb_clk",
+    "gcc_ufs_phy_axi_clk",
+    "gcc_ufs_phy_gdsc",
+    "gcc_ufs_phy_ice_core_clk",
+    "gcc_ufs_phy_phy_aux_clk",
+    "gcc_ufs_phy_rx_symbol_0_clk",
+    "gcc_ufs_phy_rx_symbol_1_clk",
+    "gcc_ufs_phy_tx_symbol_0_clk",
+    "gcc_ufs_phy_unipro_core_clk",
+    "gcc_usb30_prim_master_clk",
+    "gcc_usb30_prim_mock_utmi_clk",
+    "gcc_usb30_prim_sleep_clk",
+    "gcc_usb3_prim_phy_aux_clk",
+    "gcc_usb3_prim_phy_com_aux_clk",
+    "gcc_usb3_prim_phy_pipe_clk",
+    "usb30_prim_gdsc",
+#else
     "disp_cc_mdss_ahb_clk",
     "disp_cc_mdss_byte0_clk",
     "disp_cc_mdss_byte0_intf_clk",
@@ -162,8 +229,15 @@ const char* const platform_clock_names[] = {
     "gcc_usb3_prim_phy_com_aux_clk",
     "gcc_usb3_prim_phy_pipe_clk",
     "usb30_prim_gdsc",
+#endif
 };
 const unsigned int platform_clock_cnt = (unsigned int)(sizeof(platform_clock_names) / sizeof(platform_clock_names[0]));
 
-const unsigned short platform_tlmm_pins[] = {52u, 53u, 55u, 64u, 65u, 68u, 69u, 86u, 129u, 161u, 164u};
-const unsigned int platform_tlmm_pin_cnt = 11u;
+const unsigned short platform_tlmm_pins[] = {
+#if defined(PEP_TARGET_8250)
+    4u, 5u, 8u, 9u, 10u, 11u, 16u, 17u, 18u, 19u, 20u, 21u, 36u, 37u, 39u, 40u, 41u, 44u, 45u, 48u, 49u, 52u, 53u, 60u, 61u, 66u, 68u, 79u, 80u, 81u, 119u, 120u
+#else
+    52u, 53u, 55u, 64u, 65u, 68u, 69u, 86u, 129u, 161u, 164u
+#endif
+};
+const unsigned int platform_tlmm_pin_cnt = (unsigned int)(sizeof(platform_tlmm_pins) / sizeof(platform_tlmm_pins[0]));

@@ -865,7 +865,12 @@ static NTSTATUS PipaApplyModeLocked(_In_ PDEV_CTX c, _In_ PIPAUSBC_MODE mode)
                 c->lastError = st;
                 return st;
             }
-            KeStallExecutionProcessor(55);
+            if (KeGetCurrentIrql() == PASSIVE_LEVEL) {
+                LARGE_INTEGER d; d.QuadPart = -550LL;
+                (VOID)KeDelayExecutionThread(KernelMode, FALSE, &d);
+            } else {
+                KeStallExecutionProcessor(50);
+            }
             st = PipaSpbWriteReg(c, FSA4480_REG_SWITCH_SETTINGS, en);
             if (!NT_SUCCESS(st)) {
                 c->lastError = st;
@@ -892,7 +897,12 @@ static NTSTATUS PipaApplyModeLocked(_In_ PDEV_CTX c, _In_ PIPAUSBC_MODE mode)
                     c->lastError = st;
                     return st;
                 }
-                KeStallExecutionProcessor(100);
+                if (KeGetCurrentIrql() == PASSIVE_LEVEL) {
+                    LARGE_INTEGER d; d.QuadPart = -1000LL;
+                    (VOID)KeDelayExecutionThread(KernelMode, FALSE, &d);
+                } else {
+                    KeStallExecutionProcessor(50);
+                }
             }
 
             st = PipaSpbWriteReg(c, PS5169_REG_CFG_A0, targetA0);
@@ -988,7 +998,7 @@ static NTSTATUS PipaSetPs5169HpdLocked(_In_ PDEV_CTX c, _In_ PIPAUSBC_HPD_STATE 
             delay.QuadPart = -10000LL; /* 1 ms IRQ_HPD pulse (DP spec: 0.5..1.0 ms) */
             (VOID)KeDelayExecutionThread(KernelMode, FALSE, &delay);
         } else {
-            KeStallExecutionProcessor(750);
+            KeStallExecutionProcessor(50);
         }
         st = PipaSpbWriteReg(c, PS5169_REG_CFG_A1, PS5169_HPD_HIGH);
         if (NT_SUCCESS(st)) {
@@ -1431,9 +1441,6 @@ NTSTATUS PipaUsbcPrepareHardware(WDFDEVICE dev, WDFCMRESLIST raw, WDFCMRESLIST x
             NULL);
         if (NT_SUCCESS(st)) {
             if (acpiIf.RegisterForDeviceNotifications != NULL) {
-                if (acpiIf.InterfaceReference != NULL) {
-                    acpiIf.InterfaceReference(acpiIf.Context);
-                }
                 st = acpiIf.RegisterForDeviceNotifications(
                     acpiIf.Context,
                     PipaUsbcAcpiNotifyCallback,

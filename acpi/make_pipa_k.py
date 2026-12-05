@@ -1010,6 +1010,10 @@ def main():
                 dsd
             )
             append_sb_device(d, aml_wrap(b'\x5b\x82', body))
+        arpc_op, _, _, arpc_end = find_device_op(bytes(d), b'ARPC', suffix=b'\x08_DEP')
+        arpc_mmu = bytes(d).find(b'_SB_MMU0', arpc_op, arpc_end)
+        assert arpc_mmu > 0, 'ARPC _DEP _SB_MMU0'
+        d[arpc_mmu:arpc_mmu + 8] = b'_SB_PEP0'
         print('pipa audio: cleared AUDD->SPI4 _CRS; added I2C1 (0x984000, irq 0x27A, s1, gpio4/5), I2C3 (0x98C000, irq 0x27C, s3, gpio119/120), AMP0..AMP3 (PIPA8826)')
     if '--pipa-touch-irq' in sys.argv:
         # Append TLMM GPIO 39 GpioInt (Edge, ActiveHigh, Exclusive, PullDefault) to \_SB.SPI4._CRS

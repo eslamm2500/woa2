@@ -401,6 +401,40 @@ static VOID UartSetup(PUCHAR se, ULONG div)
     W(SE_GENI_S_CMD0, 1u << 27);
 }
 
+static __forceinline BOOLEAN UartIsReady(PUCHAR se, BOOLEAN waitDone)
+{
+    return waitDone ? ((R(SE_GENI_M_IRQ_STATUS) & 1u) != 0u)
+                    : ((R(SE_GENI_TX_FIFO_STATUS) & 0x0FFFFFFF) < 14u);
+}
+
+static VOID UartWaitReady(PUCHAR se, BOOLEAN waitDone, ULONG maxLoops50Us)
+{
+    ULONG t, msCap, stallCap;
+    LARGE_INTEGER d;
+    if (maxLoops50Us == 0u || UartIsReady(se, waitDone)) return;
+    /* Phase 1: fast-poll up to 500 us without entering the scheduler (3 Mbaud TX finishes in <100 us) */
+    for (t = 0; t < 50u; t++) {
+        KeStallExecutionProcessor(10);
+        if (UartIsReady(se, waitDone)) return;
+    }
+    /* Phase 2: yield at PASSIVE_LEVEL only when >= 6 KB stack remains (prevents 0x2B PANIC_STACK_SWITCH) */
+    if (KeGetCurrentIrql() == PASSIVE_LEVEL && IoGetRemainingStackSize() >= 6144u) {
+        msCap = (maxLoops50Us * 50u + 999u) / 1000u;
+        if (msCap == 0u) msCap = 1u;
+        d.QuadPart = -10000LL;
+        for (t = 0; t < msCap; t++) {
+            KeDelayExecutionThread(KernelMode, FALSE, &d);
+            if (UartIsReady(se, waitDone)) return;
+        }
+    } else {
+        stallCap = (maxLoops50Us > 200u) ? 200u : maxLoops50Us;
+        for (t = 0; t < stallCap; t++) {
+            KeStallExecutionProcessor(50);
+            if (UartIsReady(se, waitDone)) return;
+        }
+    }
+}
+
 static VOID UartTxTimed(PUCHAR se, const UCHAR *b, ULONG n, ULONG fifoLoops, ULONG doneLoops)
 {
     ULONG i, w, t;
@@ -409,25 +443,11 @@ static VOID UartTxTimed(PUCHAR se, const UCHAR *b, ULONG n, ULONG fifoLoops, ULO
     W(SE_GENI_M_CMD0, 1u << 27);
     for (i = 0; i < n; i += 4) {
         w = 0; for (t = 0; t < 4 && i + t < n; t++) w |= (ULONG)b[i + t] << (8 * t);
-        for (t = 0; t < fifoLoops && (R(SE_GENI_TX_FIFO_STATUS) & 0x0FFFFFFF) >= 14; t++) {
-            if (KeGetCurrentIrql() == PASSIVE_LEVEL) {
-                LARGE_INTEGER d; d.QuadPart = -500LL;
-                KeDelayExecutionThread(KernelMode, FALSE, &d);
-            } else {
-                KeStallExecutionProcessor(50);
-            }
-        }
+        UartWaitReady(se, FALSE, fifoLoops);
         if ((R(SE_GENI_TX_FIFO_STATUS) & 0x0FFFFFFF) >= 14) break;
         W(SE_GENI_TX_FIFOn, w);
     }
-    for (t = 0; t < doneLoops && !(R(SE_GENI_M_IRQ_STATUS) & 1u); t++) {
-        if (KeGetCurrentIrql() == PASSIVE_LEVEL) {
-            LARGE_INTEGER d; d.QuadPart = -500LL;
-            KeDelayExecutionThread(KernelMode, FALSE, &d);
-        } else {
-            KeStallExecutionProcessor(50);
-        }
-    }
+    UartWaitReady(se, TRUE, doneLoops);
     if (g_verbose) LOG("tx %lu bytes m_irq=%08X status=%08X ios=%08X", n, R(SE_GENI_M_IRQ_STATUS), R(SE_GENI_STATUS), R(SE_GENI_IOS));
     if (!(R(SE_GENI_M_IRQ_STATUS) & 1u)) {
         W(SE_GENI_M_CMD_CTRL_REG, 1u << 2);

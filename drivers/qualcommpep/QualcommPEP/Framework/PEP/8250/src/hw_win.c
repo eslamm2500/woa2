@@ -5813,21 +5813,6 @@ NTSTATUS hw_backend_win_d0_revalidate(_In_ WDFDEVICE dev)
             TraceEvents(TRACE_LEVEL_WARNING, TRACE_RESOURCE,
                         "pmic: GPIO provider unavailable after D0");
         trace_report(&inst->core);
-#if defined(PEP_TARGET_8250)
-        if (registry_query_u_long(L"WcnVoteLdo16a", 1u) != 0u) {
-            static const uint32_t ldo16a_fields[5] = {RAIL_TYPE_LDO, 3024000u, 1u, 4u, 0u};
-            (void)win_io_rail_vote(&inst->io, "\\_SB.PEP0.WCN", "PPP_RESOURCE_ID_LDO16_A",
-                                   ldo16a_fields);
-        }
-        if (registry_query_u_long(L"PcieKeepOn", 1u) != 0u) {
-            static const uint32_t ldo5a_fields[5] = {RAIL_TYPE_LDO, 880000u, 1u, 4u, 0u};
-            static const uint32_t ldo9a_fields[5] = {RAIL_TYPE_LDO, 1200000u, 1u, 4u, 0u};
-            (void)win_io_rail_vote(&inst->io, "\\_SB.PEP0.PCIE0", "PPP_RESOURCE_ID_LDO5_A",
-                                   ldo5a_fields);
-            (void)win_io_rail_vote(&inst->io, "\\_SB.PEP0.PCIE0", "PPP_RESOURCE_ID_LDO9_A",
-                                   ldo9a_fields);
-        }
-#endif
         result = STATUS_SUCCESS;
         TraceEvents(TRACE_LEVEL_INFORMATION, TRACE_RESOURCE,
                     "resources: D0 revalidation complete admission=open");
